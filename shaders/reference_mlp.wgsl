@@ -9,7 +9,7 @@ struct FrameUniforms {
 
 struct GridLevel {
     dims: vec4<u32>,
-    meta: vec4<u32>,
+    grid_info: vec4<u32>,
 };
 
 struct CacheHeader {

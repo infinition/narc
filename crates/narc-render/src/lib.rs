@@ -58,3 +58,66 @@ pub async fn create_headless_device() -> Result<GpuDeviceContext> {
         .ok_or_else(|| anyhow!("no compatible GPU adapter found"))?;
     request_device_for_adapter(&adapter).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use narc_bake::bake_all;
+    use narc_core::{CacheConfig, CameraState, RenderMode};
+
+    #[test]
+    fn all_four_modes_render_valid_pixels_when_gpu_available() {
+        let Ok(ctx) = pollster::block_on(create_headless_device()) else {
+            // Gracefully skip in environments where GPU enumeration is blocked.
+            return;
+        };
+        let cfg = CacheConfig::small_for_test();
+        let bundle = bake_all(&cfg);
+        let renderer = NarcRenderer::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            144,
+            &bundle,
+        );
+        let mut profiler = GpuProfiler::new(&ctx.device, &ctx.queue);
+
+        let mut camera = CameraState::default();
+        camera.set_from_trajectory(1.5);
+
+        for mode in [
+            RenderMode::Reference,
+            RenderMode::NarcCascades,
+            RenderMode::NarcUniform,
+            RenderMode::ErrorHeatmap,
+        ] {
+            let params = RenderParams {
+                mode,
+                pillar_count: 512,
+                demodulate: true,
+                exposure: 1.15,
+                heatmap_gain: 12.0,
+                light_speed: 0.9,
+                time_seconds: 1.5,
+                camera: camera.clone(),
+            };
+            let (_timings, pixels) =
+                renderer.render_offscreen_sync(&ctx.device, &ctx.queue, &params, &mut profiler, true);
+            let bytes = pixels.expect("readback pixels");
+            assert_eq!(bytes.len(), 256 * 144 * 4);
+            let mean_luma: f64 = bytes
+                .chunks_exact(4)
+                .map(|px| (px[0] as f64 + px[1] as f64 + px[2] as f64) / (3.0 * 255.0))
+                .sum::<f64>()
+                / (256.0 * 144.0);
+            assert!(
+                mean_luma > 0.02 && mean_luma < 0.98,
+                "mode {:?} unexpected mean luminance {:.4}",
+                mode,
+                mean_luma
+            );
+        }
+    }
+}
+

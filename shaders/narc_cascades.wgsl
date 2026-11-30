@@ -9,7 +9,7 @@ struct FrameUniforms {
 
 struct GridLevel {
     dims: vec4<u32>,
-    meta: vec4<u32>,
+    grid_info: vec4<u32>,
 };
 
 struct CacheHeader {
@@ -59,7 +59,7 @@ fn grid_index_5d(dims: vec4<u32>, ix: u32, iy: u32, iz: u32, iu: u32, iv: u32) -
 }
 
 fn sample_cascade_ang(level: GridLevel, ix: u32, iy: u32, iz: u32, u0: u32, u1: u32, v0: u32, v1: u32, tu: f32, tv: f32) -> vec3<f32> {
-    let base = level.meta.x;
+    let base = level.grid_info.x;
     let d = level.dims;
     let c00 = cascades_buf[base + grid_index_5d(d, ix, iy, iz, u0, v0)].xyz;
     let c10 = cascades_buf[base + grid_index_5d(d, ix, iy, iz, u1, v0)].xyz;
