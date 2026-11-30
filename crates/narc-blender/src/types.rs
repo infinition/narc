@@ -63,14 +63,30 @@ pub struct BvhTriGpu {
     pub emissive_metal: [f32; 4],
 }
 
+/// Compact 48-byte GPU vertex (saves 40% VRAM on multi-million triangle Blender scenes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct BlenderVertexGpu {
     pub pos_rough: [f32; 4],
     pub normal_metal: [f32; 4],
-    pub albedo_ao: [f32; 4],
-    pub emission_pad: [f32; 4],
-    pub uv_pad: [f32; 4],
+    /// [pack4x8unorm(albedo, 1), pack2x16float(emis.r, emis.g), pack2x16float(emis.b, 1), 0]
+    pub packed_mat: [u32; 4],
+}
+
+impl BlenderVertexGpu {
+    #[inline]
+    pub fn pack_mat(base_color: [f32; 3], emission: [f32; 3]) -> [u32; 4] {
+        let to_u8 = |v: f32| -> u32 { (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32 };
+        let alb = to_u8(base_color[0])
+            | (to_u8(base_color[1]) << 8)
+            | (to_u8(base_color[2]) << 16)
+            | (255u32 << 24);
+        let er = narc_core::f32_to_f16(emission[0]) as u32;
+        let eg = narc_core::f32_to_f16(emission[1]) as u32;
+        let eb = narc_core::f32_to_f16(emission[2]) as u32;
+        let one = narc_core::f32_to_f16(1.0) as u32;
+        [alb, er | (eg << 16), eb | (one << 16), 0]
+    }
 }
 
 /// C-ABI stats structure queried by Blender's viewport header & UI panel.

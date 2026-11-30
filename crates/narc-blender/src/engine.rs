@@ -126,9 +126,8 @@ pub struct BlenderNarcEngine {
     staging_tris: Vec<BvhTriGpu>,
     staging_lights: Vec<BlenderLightGpu>,
 
-    // GPU scene buffers
-    vertex_buf: wgpu::Buffer,
-    vertex_count: u32,
+    // GPU scene buffers (chunked vertex buffers prevent hitting Metal max_buffer_size on 10M+ tri scenes)
+    vertex_chunks: Vec<(wgpu::Buffer, u32)>,
     bvh_nodes_buf: wgpu::Buffer,
     bvh_node_count: u32,
     bvh_tris_buf: wgpu::Buffer,
@@ -138,6 +137,8 @@ pub struct BlenderNarcEngine {
     scene_uniform_buf: wgpu::Buffer,
     bounds_min: Vec3,
     bounds_max: Vec3,
+    max_storage_bytes: u64,
+    max_buffer_bytes: u64,
 
     // GPU-resident FP16 3D Radiance Cascades textures (baked directly on GPU!)
     _c0_tex: wgpu::Texture,
@@ -208,6 +209,15 @@ impl BlenderNarcEngine {
         ))
         .map_err(|e| anyhow!("request_device failed: {}", e))?;
 
+        // Never abort Blender host process on any wgpu validation/OOM error
+        device.on_uncaptured_error(Box::new(|err| {
+            eprintln!("[narc-blender] wgpu error: {}", err);
+        }));
+
+        let limits = device.limits();
+        let max_storage_bytes = limits.max_storage_buffer_binding_size as u64;
+        let max_buffer_bytes = limits.max_buffer_size;
+
         let timestamps_enabled = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let timestamp_period_ns = queue.get_timestamp_period() as f64;
         let (query_set, query_resolve, query_readback) = if timestamps_enabled {
@@ -234,12 +244,7 @@ impl BlenderNarcEngine {
         };
 
         // Initial dummy scene buffers
-        let dummy_vert = [BlenderVertexGpu::zeroed()];
-        let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bl_vb"),
-            contents: bytemuck::cast_slice(&dummy_vert),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let vertex_chunks: Vec<(wgpu::Buffer, u32)> = Vec::new();
         let dummy_node = [BvhNodeGpu::zeroed()];
         let bvh_nodes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bl_bvh_nodes"),
@@ -343,17 +348,7 @@ impl BlenderNarcEngine {
                 wgpu::VertexAttribute {
                     offset: 32,
                     shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 64,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
+                    format: wgpu::VertexFormat::Uint32x4,
                 },
             ],
         };
@@ -595,8 +590,7 @@ impl BlenderNarcEngine {
             staging_verts: Vec::new(),
             staging_tris: Vec::new(),
             staging_lights: Vec::new(),
-            vertex_buf,
-            vertex_count: 0,
+            vertex_chunks,
             bvh_nodes_buf,
             bvh_node_count: 0,
             bvh_tris_buf,
@@ -606,6 +600,8 @@ impl BlenderNarcEngine {
             scene_uniform_buf,
             bounds_min: Vec3::splat(-5.0),
             bounds_max: Vec3::splat(5.0),
+            max_storage_bytes,
+            max_buffer_bytes,
             _c0_tex: c0_tex,
             _c1_tex: c1_tex,
             _c2_tex: c2_tex,
@@ -671,13 +667,12 @@ impl BlenderNarcEngine {
             let n1 = Vec3::new(normals[b + 3], normals[b + 4], normals[b + 5]).normalize_or_zero();
             let n2 = Vec3::new(normals[b + 6], normals[b + 7], normals[b + 8]).normalize_or_zero();
 
+            let packed_mat = BlenderVertexGpu::pack_mat(base_color, emission);
             for (p, n) in [(p0, n0), (p1, n1), (p2, n2)] {
                 self.staging_verts.push(BlenderVertexGpu {
                     pos_rough: [p.x, p.y, p.z, roughness],
                     normal_metal: [n.x, n.y, n.z, metallic],
-                    albedo_ao: [base_color[0], base_color[1], base_color[2], 1.0],
-                    emission_pad: [emission[0], emission[1], emission[2], 0.0],
-                    uv_pad: [0.0; 4],
+                    packed_mat,
                 });
             }
 
@@ -730,7 +725,7 @@ impl BlenderNarcEngine {
         self.stats.light_count = self.light_count;
     }
 
-    /// Uploads geometry, builds BVH, rebuilds bind groups, and bakes 3-level FP16 Radiance Cascades on GPU.
+    /// Uploads chunked geometry, builds size-safe proxy BVH, and bakes 3-level FP16 Radiance Cascades on GPU.
     pub fn commit_scene_and_bake(
         &mut self,
         sky_horizon: [f32; 3],
@@ -741,26 +736,55 @@ impl BlenderNarcEngine {
     ) {
         self.upload_lights();
 
-        let (nodes, ordered_tris, bmin, bmax) = build_scene_bvh(&self.staging_tris);
+        // 1. Upload rasterization geometry in chunks (<= 64 MiB each, strictly within Metal max_buffer_size)
+        self.vertex_chunks.clear();
+        let vert_size = std::mem::size_of::<BlenderVertexGpu>() as u64;
+        let max_chunk_bytes = self.max_buffer_bytes.min(64 * 1024 * 1024);
+        // Align chunk vertex count to a multiple of 3 (complete triangles)
+        let verts_per_chunk = (((max_chunk_bytes / vert_size) as usize) / 3) * 3;
+        if verts_per_chunk >= 3 && !self.staging_verts.is_empty() {
+            for (ci, slice) in self.staging_verts.chunks(verts_per_chunk).enumerate() {
+                let buf = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(&format!("bl_vb_chunk_{}", ci)),
+                        contents: bytemuck::cast_slice(slice),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                self.vertex_chunks.push((buf, slice.len() as u32));
+            }
+        }
+
+        // 2. Cap BVH triangles to stay strictly inside max_storage_buffer_binding_size AND keep GPU bake interactive
+        let tri_stride = std::mem::size_of::<BvhTriGpu>() as u64;
+        let node_stride = std::mem::size_of::<BvhNodeGpu>() as u64;
+        let limit_by_tri_ssbo = (self.max_storage_bytes / tri_stride) as usize;
+        let limit_by_node_ssbo = (self.max_storage_bytes / (node_stride * 2)) as usize;
+        let max_bvh_tris = limit_by_tri_ssbo.min(limit_by_node_ssbo).min(250_000);
+
+        let bvh_input: Vec<BvhTriGpu> = if self.staging_tris.len() > max_bvh_tris && max_bvh_tris > 0 {
+            // Deterministic uniform stratified subsampling across all meshes for GI & shadow BVH
+            let total = self.staging_tris.len();
+            let mut sub = Vec::with_capacity(max_bvh_tris);
+            for i in 0..max_bvh_tris {
+                let idx = (i * total) / max_bvh_tris;
+                sub.push(self.staging_tris[idx]);
+            }
+            sub
+        } else {
+            self.staging_tris.clone()
+        };
+
+        let (nodes, ordered_tris, bmin, bmax) = build_scene_bvh(&bvh_input);
         self.bounds_min = bmin;
         self.bounds_max = bmax;
-        self.bvh_node_count = if self.staging_tris.is_empty() {
+        self.bvh_node_count = if bvh_input.is_empty() {
             0
         } else {
             nodes.len() as u32
         };
-        self.bvh_tri_count = self.staging_tris.len() as u32;
-        self.vertex_count = self.staging_verts.len() as u32;
+        self.bvh_tri_count = bvh_input.len() as u32;
 
-        if !self.staging_verts.is_empty() {
-            self.vertex_buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("bl_vb"),
-                    contents: bytemuck::cast_slice(&self.staging_verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-        }
         self.bvh_nodes_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -778,7 +802,14 @@ impl BlenderNarcEngine {
 
         self.rebuild_all_bind_groups();
 
-        self.stats.triangle_count = self.bvh_tri_count;
+        // Free large CPU staging buffers once uploaded to GPU
+        let total_scene_tris = self.staging_tris.len() as u32;
+        self.staging_verts.clear();
+        self.staging_verts.shrink_to_fit();
+        self.staging_tris.clear();
+        self.staging_tris.shrink_to_fit();
+
+        self.stats.triangle_count = total_scene_tris;
         self.stats.bvh_node_count = self.bvh_node_count;
 
         self.rebake_cascades_only(sky_horizon, sky_zenith, sky_strength, gi_intensity, bake_spp);
@@ -1111,11 +1142,15 @@ impl BlenderNarcEngine {
                 }),
                 occlusion_query_set: None,
             });
-            if self.vertex_count > 0 {
+            if !self.vertex_chunks.is_empty() {
                 rpass.set_pipeline(&self.gbuffer_pipeline);
                 rpass.set_bind_group(0, &self.gbuffer_bg, &[]);
-                rpass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-                rpass.draw(0..self.vertex_count, 0..1);
+                for (buf, vcount) in &self.vertex_chunks {
+                    if *vcount > 0 {
+                        rpass.set_vertex_buffer(0, buf.slice(..));
+                        rpass.draw(0..*vcount, 0..1);
+                    }
+                }
             }
         }
 

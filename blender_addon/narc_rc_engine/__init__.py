@@ -428,15 +428,25 @@ _CLASSES = (
 )
 
 
+@bpy.app.handlers.persistent
+def _on_blend_load_post(_dummy):
+    if NarcEngineHandle._instance is not None:
+        NarcEngineHandle._instance.scene_synced = False
+
+
 def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.narc_rc = bpy.props.PointerProperty(type=NarcRcSceneSettings)
     for panel in _get_compat_panels():
         panel.COMPAT_ENGINES.add("NARC_RC")
+    if _on_blend_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_blend_load_post)
 
 
 def unregister():
+    if _on_blend_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_blend_load_post)
     for panel in _get_compat_panels():
         panel.COMPAT_ENGINES.discard("NARC_RC")
     if hasattr(bpy.types.Scene, "narc_rc"):

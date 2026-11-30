@@ -2,6 +2,7 @@ pub mod bvh;
 pub mod engine;
 pub mod types;
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use engine::BlenderNarcEngine;
@@ -9,13 +10,14 @@ use types::{NarcBlenderRenderConfig, NarcBlenderStats};
 
 #[no_mangle]
 pub extern "C" fn narc_blender_create() -> *mut BlenderNarcEngine {
-    match BlenderNarcEngine::new() {
+    catch_unwind(|| match BlenderNarcEngine::new() {
         Ok(eng) => Box::into_raw(Box::new(eng)),
         Err(e) => {
             eprintln!("[narc-blender] init error: {}", e);
             std::ptr::null_mut()
         }
-    }
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -125,15 +127,17 @@ pub unsafe extern "C" fn narc_blender_commit_scene_and_bake(
     gi_intensity: f32,
     bake_spp: u32,
 ) {
-    if let Some(eng) = ptr.as_mut() {
-        eng.commit_scene_and_bake(
-            [sky_h_r, sky_h_g, sky_h_b],
-            [sky_z_r, sky_z_g, sky_z_b],
-            sky_strength,
-            gi_intensity,
-            bake_spp,
-        );
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(eng) = ptr.as_mut() {
+            eng.commit_scene_and_bake(
+                [sky_h_r, sky_h_g, sky_h_b],
+                [sky_z_r, sky_z_g, sky_z_b],
+                sky_strength,
+                gi_intensity,
+                bake_spp,
+            );
+        }
+    }));
 }
 
 #[no_mangle]
@@ -149,15 +153,17 @@ pub unsafe extern "C" fn narc_blender_rebake_cascades(
     gi_intensity: f32,
     bake_spp: u32,
 ) {
-    if let Some(eng) = ptr.as_mut() {
-        eng.rebake_cascades_only(
-            [sky_h_r, sky_h_g, sky_h_b],
-            [sky_z_r, sky_z_g, sky_z_b],
-            sky_strength,
-            gi_intensity,
-            bake_spp,
-        );
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(eng) = ptr.as_mut() {
+            eng.rebake_cascades_only(
+                [sky_h_r, sky_h_g, sky_h_b],
+                [sky_z_r, sky_z_g, sky_z_b],
+                sky_strength,
+                gi_intensity,
+                bake_spp,
+            );
+        }
+    }));
 }
 
 #[no_mangle]
@@ -169,15 +175,17 @@ pub unsafe extern "C" fn narc_blender_render_rgba8(
     out_ptr: *mut u8,
     out_len: u32,
 ) {
-    let Some(eng) = ptr.as_mut() else {
-        return;
-    };
-    if cfg_ptr.is_null() || out_ptr.is_null() {
-        return;
-    }
-    let cfg = &*cfg_ptr;
-    let out_slice = slice::from_raw_parts_mut(out_ptr, out_len as usize);
-    eng.render_rgba8(width, height, cfg, out_slice);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = ptr.as_mut() else {
+            return;
+        };
+        if cfg_ptr.is_null() || out_ptr.is_null() {
+            return;
+        }
+        let cfg = &*cfg_ptr;
+        let out_slice = slice::from_raw_parts_mut(out_ptr, out_len as usize);
+        eng.render_rgba8(width, height, cfg, out_slice);
+    }));
 }
 
 #[no_mangle]
