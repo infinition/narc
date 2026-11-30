@@ -1,0 +1,13 @@
+[package]
+name = "narc-bake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+narc-core = { path = "../narc-core" }
+rayon.workspace = true

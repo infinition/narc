@@ -1,0 +1,5 @@
+/target
+/results
+/cache
+.DS_Store
+*.bin
