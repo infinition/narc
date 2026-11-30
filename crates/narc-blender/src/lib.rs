@@ -1,12 +1,13 @@
 pub mod bvh;
 pub mod engine;
+pub mod mesh;
 pub mod types;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use engine::BlenderNarcEngine;
-use types::{NarcBlenderRenderConfig, NarcBlenderStats};
+use types::{NarcBlenderRenderConfig, NarcBlenderStats, NarcMaterialDesc};
 
 #[no_mangle]
 pub extern "C" fn narc_blender_create() -> *mut BlenderNarcEngine {
@@ -22,57 +23,161 @@ pub extern "C" fn narc_blender_create() -> *mut BlenderNarcEngine {
 
 #[no_mangle]
 pub unsafe extern "C" fn narc_blender_destroy(ptr: *mut BlenderNarcEngine) {
-    if !ptr.is_null() {
-        drop(Box::from_raw(ptr));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            drop(Box::from_raw(ptr));
+        }
+    }));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn narc_blender_begin_scene(ptr: *mut BlenderNarcEngine) {
-    if let Some(eng) = ptr.as_mut() {
-        eng.begin_scene();
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(eng) = ptr.as_mut() {
+            eng.begin_scene();
+        }
+    }));
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn narc_blender_push_triangles(
+pub unsafe extern "C" fn narc_blender_push_color_texture(
+    ptr: *mut BlenderNarcEngine,
+    width: u32,
+    height: u32,
+    rgba8_ptr: *const u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = ptr.as_mut() else {
+            return -1;
+        };
+        if rgba8_ptr.is_null() || width == 0 || height == 0 {
+            return -1;
+        }
+        let data = slice::from_raw_parts(rgba8_ptr, (width as usize) * (height as usize) * 4);
+        eng.push_color_texture(width, height, data)
+    }))
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_push_data_texture(
+    ptr: *mut BlenderNarcEngine,
+    width: u32,
+    height: u32,
+    rgba8_ptr: *const u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = ptr.as_mut() else {
+            return -1;
+        };
+        if rgba8_ptr.is_null() || width == 0 || height == 0 {
+            return -1;
+        }
+        let data = slice::from_raw_parts(rgba8_ptr, (width as usize) * (height as usize) * 4);
+        eng.push_data_texture(width, height, data)
+    }))
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_set_env_hdri(
+    ptr: *mut BlenderNarcEngine,
+    width: u32,
+    height: u32,
+    rgba32f_ptr: *const f32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = ptr.as_mut() else {
+            return;
+        };
+        if rgba32f_ptr.is_null() || width == 0 || height == 0 {
+            return;
+        }
+        let data = slice::from_raw_parts(rgba32f_ptr, (width as usize) * (height as usize) * 4);
+        eng.set_env_hdri(width, height, data);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_push_material(
+    ptr: *mut BlenderNarcEngine,
+    mat_ptr: *const NarcMaterialDesc,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = ptr.as_mut() else {
+            return 0;
+        };
+        if mat_ptr.is_null() {
+            return 0;
+        }
+        eng.push_material(&*mat_ptr)
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_push_mesh_data(
     ptr: *mut BlenderNarcEngine,
     positions_ptr: *const f32,
     normals_ptr: *const f32,
-    tri_count: u32,
-    base_r: f32,
-    base_g: f32,
-    base_b: f32,
-    roughness: f32,
-    metallic: f32,
-    emis_r: f32,
-    emis_g: f32,
-    emis_b: f32,
+    uvs_ptr: *const f32,
+    vert_count: u32,
+    indices_ptr: *const u32,
+    index_count: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = ptr.as_mut() else {
+            return -1;
+        };
+        if positions_ptr.is_null()
+            || normals_ptr.is_null()
+            || indices_ptr.is_null()
+            || vert_count == 0
+            || index_count < 3
+        {
+            return -1;
+        }
+        let vc = vert_count as usize;
+        let ic = index_count as usize;
+        let positions = slice::from_raw_parts(positions_ptr, vc * 3);
+        let normals = slice::from_raw_parts(normals_ptr, vc * 3);
+        let uvs = if uvs_ptr.is_null() {
+            &[]
+        } else {
+            slice::from_raw_parts(uvs_ptr, vc * 2)
+        };
+        let indices = slice::from_raw_parts(indices_ptr, ic);
+        eng.push_mesh_data(positions, normals, uvs, indices)
+    }))
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_push_mesh_instance(
+    ptr: *mut BlenderNarcEngine,
+    mesh_id: i32,
+    mat_id: u32,
+    model_col_major_ptr: *const f32,
 ) {
-    let Some(eng) = ptr.as_mut() else {
-        return;
-    };
-    if positions_ptr.is_null() || normals_ptr.is_null() || tri_count == 0 {
-        return;
-    }
-    let float_len = (tri_count as usize) * 9;
-    let positions = slice::from_raw_parts(positions_ptr, float_len);
-    let normals = slice::from_raw_parts(normals_ptr, float_len);
-    eng.push_triangles(
-        positions,
-        normals,
-        [base_r, base_g, base_b],
-        roughness,
-        metallic,
-        [emis_r, emis_g, emis_b],
-    );
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = ptr.as_mut() else {
+            return;
+        };
+        if model_col_major_ptr.is_null() {
+            return;
+        }
+        let arr: &[f32; 16] = &*(model_col_major_ptr as *const [f32; 16]);
+        eng.push_mesh_instance(mesh_id, mat_id, arr);
+    }));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn narc_blender_clear_lights(ptr: *mut BlenderNarcEngine) {
-    if let Some(eng) = ptr.as_mut() {
-        eng.clear_lights();
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(eng) = ptr.as_mut() {
+            eng.clear_lights();
+        }
+    }));
 }
 
 #[no_mangle]
@@ -93,25 +198,29 @@ pub unsafe extern "C" fn narc_blender_push_light(
     spot_cos_outer: f32,
     spot_cos_inner: f32,
 ) {
-    if let Some(eng) = ptr.as_mut() {
-        eng.push_light(
-            kind,
-            [px, py, pz],
-            [dx, dy, dz],
-            [cr, cg, cb],
-            power,
-            radius,
-            spot_cos_outer,
-            spot_cos_inner,
-        );
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(eng) = ptr.as_mut() {
+            eng.push_light(
+                kind,
+                [px, py, pz],
+                [dx, dy, dz],
+                [cr, cg, cb],
+                power,
+                radius,
+                spot_cos_outer,
+                spot_cos_inner,
+            );
+        }
+    }));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn narc_blender_upload_lights(ptr: *mut BlenderNarcEngine) {
-    if let Some(eng) = ptr.as_mut() {
-        eng.upload_lights();
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(eng) = ptr.as_mut() {
+            eng.upload_lights();
+        }
+    }));
 }
 
 #[no_mangle]
@@ -193,7 +302,9 @@ pub unsafe extern "C" fn narc_blender_get_stats(
     ptr: *mut BlenderNarcEngine,
     out_stats: *mut NarcBlenderStats,
 ) {
-    if let (Some(eng), Some(out)) = (ptr.as_ref(), out_stats.as_mut()) {
-        *out = eng.stats();
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(eng), Some(out)) = (ptr.as_ref(), out_stats.as_mut()) {
+            *out = eng.stats();
+        }
+    }));
 }

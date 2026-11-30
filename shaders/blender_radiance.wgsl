@@ -8,10 +8,12 @@ struct BlenderSceneUniforms {
     sky_zenith: vec4<f32>,
     flags: vec4<u32>,
     dims: vec4<u32>,
+    flags2: vec4<u32>,
     c0_dims: vec4<u32>,
     c1_dims: vec4<u32>,
     c2_dims: vec4<u32>,
     params: vec4<f32>,
+    post_params: vec4<f32>,
 };
 
 struct BlenderLight {
@@ -43,12 +45,13 @@ struct BvhTri {
 @group(0) @binding(4) var cascade0_tex: texture_3d<f32>;
 @group(0) @binding(5) var cascade1_tex: texture_3d<f32>;
 @group(0) @binding(6) var cascade2_tex: texture_3d<f32>;
-@group(0) @binding(7) var cache_sampler: sampler;
-@group(0) @binding(8) var gb_pos_rough: texture_2d<f32>;
-@group(0) @binding(9) var gb_normal_metal: texture_2d<f32>;
-@group(0) @binding(10) var gb_albedo_mask: texture_2d<f32>;
-@group(0) @binding(11) var out_diffuse_gi: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(12) var out_glossy_gi: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var env_hdri_tex: texture_2d<f32>;
+@group(0) @binding(8) var cache_sampler: sampler;
+@group(0) @binding(9) var gb_pos_rough: texture_2d<f32>;
+@group(0) @binding(10) var gb_normal_metal: texture_2d<f32>;
+@group(0) @binding(11) var gb_emission_mask: texture_2d<f32>;
+@group(0) @binding(12) var out_diffuse_gi: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(13) var out_glossy_gi: texture_storage_2d<rgba16float, write>;
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -115,8 +118,8 @@ fn cs_cascades(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let alb_mask = textureLoad(gb_albedo_mask, coord, 0);
-    if (alb_mask.w < 0.5) {
+    let emis_mask = textureLoad(gb_emission_mask, coord, 0);
+    if (emis_mask.w < 0.5) {
         textureStore(out_diffuse_gi, coord, vec4<f32>(0.0));
         textureStore(out_glossy_gi, coord, vec4<f32>(0.0));
         return;
@@ -129,12 +132,11 @@ fn cs_cascades(@builtin(global_invocation_id) gid: vec3<u32>) {
     let view_dir = normalize(scene.camera_pos_exposure.xyz - world_pos);
     let refl = reflect(-view_dir, normal);
 
-    // Voxel-scaled normal + view bias prevents self-intersection probe leaks on walls & columns
     let bmin = scene.bounds_min_lights.xyz;
     let bmax = scene.bounds_max_bounces.xyz;
     let extent = max(bmax - bmin, vec3<f32>(1e-4));
     let voxel_size = extent / vec3<f32>(f32(scene.c0_dims.x), f32(scene.c0_dims.y), f32(scene.c0_dims.z));
-    let sample_pos = world_pos + (normal * 0.35 + view_dir * 0.15) * voxel_size;
+    let sample_pos = world_pos + (normal * 0.65 + view_dir * 0.12) * voxel_size;
     let uvw = clamp((sample_pos - bmin) / extent, vec3<f32>(0.0), vec3<f32>(1.0));
 
     let oct_n = oct_encode(normal);
@@ -149,7 +151,6 @@ fn cs_cascades(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out_glossy_gi, coord, vec4<f32>(glossy_gi, 1.0));
 }
 
-// Reference Mode: live per-pixel GPU BVH path-traced GI (for 1:1 comparison against NARC-RC)
 fn hash_u32(x_in: u32) -> u32 {
     var x = x_in;
     x = x ^ (x >> 16u);
@@ -165,6 +166,11 @@ fn rand01(seed: u32) -> f32 {
 }
 
 fn eval_sky(rd: vec3<f32>) -> vec3<f32> {
+    if (scene.flags2.y != 0u) {
+        let u = fract(atan2(rd.y, rd.x) / TAU + 0.5);
+        let v = clamp(asin(clamp(rd.z, -1.0, 1.0)) / PI + 0.5, 0.001, 0.999);
+        return textureSampleLevel(env_hdri_tex, cache_sampler, vec2<f32>(u, v), 0.0).rgb * scene.sky_horizon.w;
+    }
     let up = clamp(rd.z * 0.5 + 0.5, 0.0, 1.0);
     return mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, pow(up, 0.75)) * scene.sky_horizon.w;
 }
@@ -191,7 +197,6 @@ fn trace_bvh(ro: vec3<f32>, rd: vec3<f32>, t_max: f32) -> HitInfo {
     if (node_count == 0u) {
         return best;
     }
-
     let safe_rd = vec3<f32>(
         select(rd.x, 1e-6, abs(rd.x) < 1e-6),
         select(rd.y, 1e-6, abs(rd.y) < 1e-6),
@@ -296,8 +301,8 @@ fn cs_reference(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let alb_mask = textureLoad(gb_albedo_mask, coord, 0);
-    if (alb_mask.w < 0.5) {
+    let emis_mask = textureLoad(gb_emission_mask, coord, 0);
+    if (emis_mask.w < 0.5) {
         textureStore(out_diffuse_gi, coord, vec4<f32>(0.0));
         textureStore(out_glossy_gi, coord, vec4<f32>(0.0));
         return;
@@ -335,12 +340,11 @@ fn cs_reference(@builtin(global_invocation_id) gid: vec3<u32>) {
             let diffuse_alb = tri.albedo_rough.rgb * (1.0 - tri.emissive_metal.w);
             acc = acc + tri.emissive_metal.rgb
                 + eval_direct_at_hit(hit_p, hit.normal, diffuse_alb)
-                + diffuse_alb * eval_sky(hit.normal) * 0.18;
+                + diffuse_alb * eval_sky(hit.normal) * 0.22;
         }
     }
     let diff_gi = (acc / f32(spp)) * scene.bounds_max_bounces.w;
 
-    // 1-ray specular glossy bounce for reference
     let g_hit = trace_bvh(ro, refl, 120.0);
     var glossy_gi = eval_sky(refl);
     if (g_hit.tri_idx != 0xFFFFFFFFu) {
@@ -349,7 +353,7 @@ fn cs_reference(@builtin(global_invocation_id) gid: vec3<u32>) {
         let diffuse_alb = tri.albedo_rough.rgb * (1.0 - tri.emissive_metal.w);
         glossy_gi = tri.emissive_metal.rgb
             + eval_direct_at_hit(hit_p, g_hit.normal, diffuse_alb)
-            + diffuse_alb * eval_sky(g_hit.normal) * 0.20;
+            + diffuse_alb * eval_sky(g_hit.normal) * 0.22;
     }
     glossy_gi = glossy_gi * scene.bounds_max_bounces.w;
 

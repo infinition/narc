@@ -8,10 +8,12 @@ struct BlenderSceneUniforms {
     sky_zenith: vec4<f32>,
     flags: vec4<u32>,
     dims: vec4<u32>,
+    flags2: vec4<u32>,
     c0_dims: vec4<u32>,
     c1_dims: vec4<u32>,
     c2_dims: vec4<u32>,
     params: vec4<f32>,
+    post_params: vec4<f32>,
 };
 
 struct BlenderLight {
@@ -42,8 +44,9 @@ struct BvhTri {
 @group(0) @binding(3) var<storage, read> lights: array<BlenderLight>;
 @group(0) @binding(4) var base_c0_tex: texture_3d<f32>;
 @group(0) @binding(5) var base_c1_tex: texture_3d<f32>;
-@group(0) @binding(6) var cache_sampler: sampler;
-@group(0) @binding(7) var out_cascade: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(6) var env_hdri_tex: texture_2d<f32>;
+@group(0) @binding(7) var cache_sampler: sampler;
+@group(0) @binding(8) var out_cascade: texture_storage_3d<rgba16float, write>;
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -107,10 +110,13 @@ fn sample_grid_3d_hw(tex: texture_3d<f32>, dims: vec4<u32>, uvw: vec3<f32>, oct:
 }
 
 fn eval_sky(rd: vec3<f32>) -> vec3<f32> {
-    // Blender is Z-up
+    if (scene.flags2.y != 0u) {
+        let u = fract(atan2(rd.y, rd.x) / TAU + 0.5);
+        let v = clamp(asin(clamp(rd.z, -1.0, 1.0)) / PI + 0.5, 0.001, 0.999);
+        return textureSampleLevel(env_hdri_tex, cache_sampler, vec2<f32>(u, v), 0.0).rgb * scene.sky_horizon.w;
+    }
     let up = clamp(rd.z * 0.5 + 0.5, 0.0, 1.0);
-    let sky = mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, pow(up, 0.75));
-    return sky * scene.sky_horizon.w;
+    return mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, pow(up, 0.75)) * scene.sky_horizon.w;
 }
 
 fn intersect_aabb(ro: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, t_max: f32) -> f32 {
@@ -155,11 +161,9 @@ fn trace_bvh(ro: vec3<f32>, rd: vec3<f32>, t_max: f32) -> HitInfo {
             continue;
         }
         let node = bvh_nodes[idx];
-        let hit_box = intersect_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, best.t);
-        if (hit_box >= best.t) {
+        if (intersect_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, best.t) >= best.t) {
             continue;
         }
-
         if (node.tri_count > 0u) {
             for (var i: u32 = 0u; i < node.tri_count; i = i + 1u) {
                 let ti = node.left_or_first + i;
@@ -192,19 +196,13 @@ fn trace_bvh(ro: vec3<f32>, rd: vec3<f32>, t_max: f32) -> HitInfo {
             }
         } else if (sp + 2 <= 32) {
             let left = node.left_or_first;
-            let right = left + 1u;
-            stack[sp] = right;
+            stack[sp] = left + 1u;
             sp = sp + 1;
             stack[sp] = left;
             sp = sp + 1;
         }
     }
     return best;
-}
-
-fn trace_shadow(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
-    let hit = trace_bvh(ro, rd, max_dist);
-    return select(0.0, 1.0, hit.tri_idx == 0xFFFFFFFFu);
 }
 
 fn eval_direct_at_hit(hit_pos: vec3<f32>, hit_n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
@@ -220,7 +218,6 @@ fn eval_direct_at_hit(hit_pos: vec3<f32>, hit_n: vec3<f32>, albedo: vec3<f32>) -
         var atten = 1.0;
 
         if (kind == 1u) {
-            // SUN light
             l_dir = normalize(-lt.dir_radius.xyz);
             dist = 200.0;
             atten = lt.color_power.w;
@@ -238,16 +235,14 @@ fn eval_direct_at_hit(hit_pos: vec3<f32>, hit_n: vec3<f32>, albedo: vec3<f32>) -
 
         let ndotl = max(dot(hit_n, l_dir), 0.0);
         if (ndotl > 0.001 && atten > 1e-4) {
-            let vis = trace_shadow(ro, l_dir, max(dist - 0.03, 0.01));
+            let hit = trace_bvh(ro, l_dir, max(dist - 0.03, 0.01));
+            let vis = select(0.0, 1.0, hit.tri_idx == 0xFFFFFFFFu);
             sum = sum + (albedo / PI) * lt.color_power.rgb * atten * ndotl * vis;
         }
     }
     return sum;
 }
 
-/// Evaluates deterministic Fibonacci cosine-weighted hemisphere multi-bounce irradiance.
-/// Low-discrepancy sampling eliminates probe-to-probe Monte Carlo blotching, and short-range
-/// interior hits are ignored so probes near thin walls or inside pillars never leak black.
 fn gather_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, base_seed: u32, spp: u32) -> vec3<f32> {
     let n = normalize(normal);
     let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.92);
@@ -264,10 +259,7 @@ fn gather_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, base_seed: u32, sp
         let u1 = (f32(s) + 0.5) / f32(spp);
         let r = sqrt(clamp(u1, 0.0, 1.0));
         let phi = f32(s) * golden_angle + rot_offset;
-        let lx = r * cos(phi);
-        let ly = r * sin(phi);
-        let lz = sqrt(max(1.0 - u1, 0.0));
-        let rd = normalize(tangent * lx + bitangent * ly + n * lz);
+        let rd = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) + n * sqrt(max(1.0 - u1, 0.0)));
 
         let hit = trace_bvh(ro, rd, 120.0);
         if (hit.tri_idx == 0xFFFFFFFFu) {
@@ -275,7 +267,6 @@ fn gather_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, base_seed: u32, sp
             weight_sum = weight_sum + 1.0;
         } else {
             let tri = bvh_tris[hit.tri_idx];
-            // Detect probe accidentally embedded inside a solid mesh (very close backface hit)
             let geo_n = normalize(cross(tri.e1_pad.xyz, tri.e2_pad.xyz));
             if (dot(geo_n, rd) > 0.0 && hit.t < 0.45) {
                 continue;
@@ -283,7 +274,7 @@ fn gather_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, base_seed: u32, sp
             let hit_p = ro + rd * hit.t;
             let diffuse_alb = tri.albedo_rough.rgb * (1.0 - tri.emissive_metal.w);
             let direct = eval_direct_at_hit(hit_p, hit.normal, diffuse_alb);
-            let ambient_fill = diffuse_alb * eval_sky(hit.normal) * 0.18;
+            let ambient_fill = diffuse_alb * eval_sky(hit.normal) * 0.22;
             acc = acc + tri.emissive_metal.rgb + direct + ambient_fill;
             weight_sum = weight_sum + 1.0;
         }
@@ -303,7 +294,6 @@ fn cs_bake_c0(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= tex_w || gid.y >= tex_h || gid.z >= dims.z) {
         return;
     }
-
     let iu = gid.x / dims.x;
     let ix = gid.x % dims.x;
     let iv = gid.y / dims.y;
@@ -336,7 +326,6 @@ fn cs_bake_c1(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= tex_w || gid.y >= tex_h || gid.z >= dims.z) {
         return;
     }
-
     let iu = gid.x / dims.x;
     let ix = gid.x % dims.x;
     let iv = gid.y / dims.y;
@@ -359,8 +348,7 @@ fn cs_bake_c1(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spp = u32(max(scene.params.w, 4.0));
     let irr = gather_irradiance(world_pos, normal, seed, spp);
     let base_c0 = sample_grid_3d_hw(base_c0_tex, scene.c0_dims, uvw, oct);
-    let residual = irr - base_c0;
-    textureStore(out_cascade, vec3<i32>(gid), vec4<f32>(residual, 1.0));
+    textureStore(out_cascade, vec3<i32>(gid), vec4<f32>(irr - base_c0, 1.0));
 }
 
 @compute @workgroup_size(4, 4, 4)
@@ -371,7 +359,6 @@ fn cs_bake_c2(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= tex_w || gid.y >= tex_h || gid.z >= dims.z) {
         return;
     }
-
     let iu = gid.x / dims.x;
     let ix = gid.x % dims.x;
     let iv = gid.y / dims.y;
@@ -388,18 +375,17 @@ fn cs_bake_c2(@builtin(global_invocation_id) gid: vec3<u32>) {
         f32(iv) / max(f32(dims.w - 1u), 1.0)
     );
 
-    // Cascade 2: high angular resolution (16x16) directional glossy environment probe
     let world_pos = mix(scene.bounds_min_lights.xyz, scene.bounds_max_bounces.xyz, uvw);
     let dir = oct_decode(oct);
-    let hit = trace_bvh(world_pos + dir * 0.04, dir, 120.0);
+    let hit = trace_bvh(world_pos + dir * 0.06, dir, 120.0);
     var env_rad = eval_sky(dir);
     if (hit.tri_idx != 0xFFFFFFFFu) {
         let tri = bvh_tris[hit.tri_idx];
-        let hit_p = world_pos + dir * (0.04 + hit.t);
+        let hit_p = world_pos + dir * (0.06 + hit.t);
         let diffuse_alb = tri.albedo_rough.rgb * (1.0 - tri.emissive_metal.w);
         env_rad = tri.emissive_metal.rgb
             + eval_direct_at_hit(hit_p, hit.normal, diffuse_alb)
-            + diffuse_alb * eval_sky(hit.normal) * 0.20;
+            + diffuse_alb * eval_sky(hit.normal) * 0.22;
     }
     textureStore(out_cascade, vec3<i32>(gid), vec4<f32>(env_rad * scene.bounds_max_bounces.w, 1.0));
 }

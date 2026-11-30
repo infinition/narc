@@ -3,6 +3,25 @@ from pathlib import Path
 import numpy as np
 
 
+class NarcMaterialDesc(ctypes.Structure):
+    _fields_ = [
+        ("base_color", ctypes.c_float * 3),
+        ("alpha", ctypes.c_float),
+        ("emission", ctypes.c_float * 3),
+        ("sss_weight", ctypes.c_float),
+        ("roughness", ctypes.c_float),
+        ("metallic", ctypes.c_float),
+        ("normal_strength", ctypes.c_float),
+        ("alpha_cutoff", ctypes.c_float),
+        ("albedo_tex", ctypes.c_int32),
+        ("normal_tex", ctypes.c_int32),
+        ("roughness_tex", ctypes.c_int32),
+        ("metallic_tex", ctypes.c_int32),
+        ("emission_tex", ctypes.c_int32),
+        ("alpha_tex", ctypes.c_int32),
+    ]
+
+
 class NarcBlenderRenderConfig(ctypes.Structure):
     _fields_ = [
         ("view_proj_col_major", ctypes.c_float * 16),
@@ -22,6 +41,10 @@ class NarcBlenderRenderConfig(ctypes.Structure):
         ("ref_spp", ctypes.c_uint32),
         ("bake_spp", ctypes.c_uint32),
         ("frame_seed", ctypes.c_uint32),
+        ("ao_enabled", ctypes.c_uint32),
+        ("ao_strength", ctypes.c_float),
+        ("shadow_samples", ctypes.c_uint32),
+        ("accum_count", ctypes.c_uint32),
         ("pad", ctypes.c_uint32),
     ]
 
@@ -35,7 +58,9 @@ class NarcBlenderStats(ctypes.Structure):
         ("bvh_node_count", ctypes.c_uint32),
         ("light_count", ctypes.c_uint32),
         ("gpu_timestamps_used", ctypes.c_uint32),
-        ("pad", ctypes.c_uint32),
+        ("texture_count", ctypes.c_uint32),
+        ("accum_samples", ctypes.c_uint32),
+        ("draw_calls", ctypes.c_uint32),
     ]
 
 
@@ -77,36 +102,51 @@ class NarcEngineHandle:
         if not self.ptr:
             raise RuntimeError("Failed to initialize Metal GPU device in libnarc_blender.dylib")
         self.scene_synced = False
-        self.last_geom_hash = None
-        self.last_light_hash = None
+        self.accum_count = 0
 
     def _bind_signatures(self):
-        c_void_p = ctypes.c_void_p
+        c_vp = ctypes.c_void_p
         c_f = ctypes.c_float
         c_u32 = ctypes.c_uint32
+        c_i32 = ctypes.c_int32
         c_fp = ctypes.POINTER(ctypes.c_float)
+        c_u32p = ctypes.POINTER(ctypes.c_uint32)
         c_u8p = ctypes.POINTER(ctypes.c_uint8)
 
         self.lib.narc_blender_create.argtypes = []
-        self.lib.narc_blender_create.restype = c_void_p
+        self.lib.narc_blender_create.restype = c_vp
 
-        self.lib.narc_blender_destroy.argtypes = [c_void_p]
+        self.lib.narc_blender_destroy.argtypes = [c_vp]
         self.lib.narc_blender_destroy.restype = None
 
-        self.lib.narc_blender_begin_scene.argtypes = [c_void_p]
+        self.lib.narc_blender_begin_scene.argtypes = [c_vp]
         self.lib.narc_blender_begin_scene.restype = None
 
-        self.lib.narc_blender_push_triangles.argtypes = [
-            c_void_p, c_fp, c_fp, c_u32,
-            c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_f,
-        ]
-        self.lib.narc_blender_push_triangles.restype = None
+        self.lib.narc_blender_push_color_texture.argtypes = [c_vp, c_u32, c_u32, c_u8p]
+        self.lib.narc_blender_push_color_texture.restype = c_i32
 
-        self.lib.narc_blender_clear_lights.argtypes = [c_void_p]
+        self.lib.narc_blender_push_data_texture.argtypes = [c_vp, c_u32, c_u32, c_u8p]
+        self.lib.narc_blender_push_data_texture.restype = c_i32
+
+        self.lib.narc_blender_set_env_hdri.argtypes = [c_vp, c_u32, c_u32, c_fp]
+        self.lib.narc_blender_set_env_hdri.restype = None
+
+        self.lib.narc_blender_push_material.argtypes = [c_vp, ctypes.POINTER(NarcMaterialDesc)]
+        self.lib.narc_blender_push_material.restype = c_u32
+
+        self.lib.narc_blender_push_mesh_data.argtypes = [
+            c_vp, c_fp, c_fp, c_fp, c_u32, c_u32p, c_u32
+        ]
+        self.lib.narc_blender_push_mesh_data.restype = c_i32
+
+        self.lib.narc_blender_push_mesh_instance.argtypes = [c_vp, c_i32, c_u32, c_fp]
+        self.lib.narc_blender_push_mesh_instance.restype = None
+
+        self.lib.narc_blender_clear_lights.argtypes = [c_vp]
         self.lib.narc_blender_clear_lights.restype = None
 
         self.lib.narc_blender_push_light.argtypes = [
-            c_void_p, c_u32,
+            c_vp, c_u32,
             c_f, c_f, c_f,
             c_f, c_f, c_f,
             c_f, c_f, c_f,
@@ -114,28 +154,28 @@ class NarcEngineHandle:
         ]
         self.lib.narc_blender_push_light.restype = None
 
-        self.lib.narc_blender_upload_lights.argtypes = [c_void_p]
+        self.lib.narc_blender_upload_lights.argtypes = [c_vp]
         self.lib.narc_blender_upload_lights.restype = None
 
         self.lib.narc_blender_commit_scene_and_bake.argtypes = [
-            c_void_p, c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_u32,
+            c_vp, c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_u32,
         ]
         self.lib.narc_blender_commit_scene_and_bake.restype = None
 
         self.lib.narc_blender_rebake_cascades.argtypes = [
-            c_void_p, c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_u32,
+            c_vp, c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_f, c_u32,
         ]
         self.lib.narc_blender_rebake_cascades.restype = None
 
         self.lib.narc_blender_render_rgba8.argtypes = [
-            c_void_p, c_u32, c_u32,
+            c_vp, c_u32, c_u32,
             ctypes.POINTER(NarcBlenderRenderConfig),
             c_u8p, c_u32,
         ]
         self.lib.narc_blender_render_rgba8.restype = None
 
         self.lib.narc_blender_get_stats.argtypes = [
-            c_void_p, ctypes.POINTER(NarcBlenderStats),
+            c_vp, ctypes.POINTER(NarcBlenderStats),
         ]
         self.lib.narc_blender_get_stats.restype = None
 
@@ -147,28 +187,68 @@ class NarcEngineHandle:
     def begin_scene(self):
         self.lib.narc_blender_begin_scene(self.ptr)
 
-    def push_triangles(
+    def push_color_texture(self, width: int, height: int, rgba8: np.ndarray) -> int:
+        arr = np.ascontiguousarray(rgba8, dtype=np.uint8)
+        return int(
+            self.lib.narc_blender_push_color_texture(
+                self.ptr, int(width), int(height), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            )
+        )
+
+    def push_data_texture(self, width: int, height: int, rgba8: np.ndarray) -> int:
+        arr = np.ascontiguousarray(rgba8, dtype=np.uint8)
+        return int(
+            self.lib.narc_blender_push_data_texture(
+                self.ptr, int(width), int(height), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            )
+        )
+
+    def set_env_hdri(self, width: int, height: int, rgba32f: np.ndarray):
+        arr = np.ascontiguousarray(rgba32f, dtype=np.float32)
+        self.lib.narc_blender_set_env_hdri(
+            self.ptr, int(width), int(height), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        )
+
+    def push_material(self, desc: NarcMaterialDesc) -> int:
+        return int(self.lib.narc_blender_push_material(self.ptr, ctypes.byref(desc)))
+
+    def push_mesh_data(
         self,
         positions: np.ndarray,
         normals: np.ndarray,
-        base_color,
-        roughness: float,
-        metallic: float,
-        emission,
-    ):
+        uvs: np.ndarray,
+        indices: np.ndarray,
+    ) -> int:
         pos_c = np.ascontiguousarray(positions, dtype=np.float32)
         nrm_c = np.ascontiguousarray(normals, dtype=np.float32)
-        tri_count = pos_c.size // 9
-        if tri_count == 0:
-            return
-        self.lib.narc_blender_push_triangles(
+        idx_c = np.ascontiguousarray(indices, dtype=np.uint32)
+        vcount = pos_c.size // 3
+        if vcount == 0 or idx_c.size < 3:
+            return -1
+        if uvs is not None and uvs.size >= vcount * 2:
+            uv_c = np.ascontiguousarray(uvs, dtype=np.float32)
+            uv_ptr = uv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        else:
+            uv_ptr = ctypes.POINTER(ctypes.c_float)()
+        return int(
+            self.lib.narc_blender_push_mesh_data(
+                self.ptr,
+                pos_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                nrm_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                uv_ptr,
+                vcount,
+                idx_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                idx_c.size,
+            )
+        )
+
+    def push_mesh_instance(self, mesh_id: int, mat_id: int, model_col_major: np.ndarray):
+        m = np.ascontiguousarray(model_col_major, dtype=np.float32)
+        self.lib.narc_blender_push_mesh_instance(
             self.ptr,
-            pos_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            nrm_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            tri_count,
-            float(base_color[0]), float(base_color[1]), float(base_color[2]),
-            float(roughness), float(metallic),
-            float(emission[0]), float(emission[1]), float(emission[2]),
+            int(mesh_id),
+            int(mat_id),
+            m.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
 
     def clear_lights(self):
@@ -208,6 +288,7 @@ class NarcEngineHandle:
             float(sky_strength), float(gi_intensity), int(bake_spp),
         )
         self.scene_synced = True
+        self.accum_count = 0
 
     def rebake_cascades(
         self, sky_horizon, sky_zenith, sky_strength: float, gi_intensity: float, bake_spp: int
@@ -218,6 +299,7 @@ class NarcEngineHandle:
             float(sky_zenith[0]), float(sky_zenith[1]), float(sky_zenith[2]),
             float(sky_strength), float(gi_intensity), int(bake_spp),
         )
+        self.accum_count = 0
 
     def render_rgba8(self, width: int, height: int, cfg: NarcBlenderRenderConfig, out_buf: np.ndarray):
         self.lib.narc_blender_render_rgba8(

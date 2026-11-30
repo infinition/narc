@@ -1,59 +1,247 @@
+import ctypes
 import math
 import bpy
 import numpy as np
 from mathutils import Vector
 
+from .bridge import NarcMaterialDesc
 
-def extract_material_params(mat):
-    """Returns (base_color_rgb, roughness, metallic, emission_rgb) from a Blender material."""
-    base = (0.72, 0.72, 0.72)
-    roughness = 0.45
-    metallic = 0.0
-    emission = (0.0, 0.0, 0.0)
 
-    if mat is None:
-        return base, roughness, metallic, emission
+def _find_upstream_image(socket, visited=None, max_depth=8):
+    """Recursively traces shader links upstream to find a Blender Image Texture node."""
+    if socket is None or not socket.is_linked or max_depth <= 0:
+        return None
+    if visited is None:
+        visited = set()
+    for link in socket.links:
+        node = link.from_node
+        if node is None or node in visited:
+            continue
+        visited.add(node)
+        if node.type == "TEX_IMAGE" and node.image is not None:
+            return node.image
+        for inp in node.inputs:
+            if inp.is_linked:
+                img = _find_upstream_image(inp, visited, max_depth - 1)
+                if img is not None:
+                    return img
+    return None
 
-    if mat.use_nodes and mat.node_tree is not None:
-        for node in mat.node_tree.nodes:
-            if node.type == "BSDF_PRINCIPLED":
-                bc = node.inputs.get("Base Color")
-                if bc is not None:
-                    c = bc.default_value
-                    base = (float(c[0]), float(c[1]), float(c[2]))
-                rg = node.inputs.get("Roughness")
-                if rg is not None:
-                    roughness = float(rg.default_value)
-                mt = node.inputs.get("Metallic")
-                if mt is not None:
-                    metallic = float(mt.default_value)
-                em_col = node.inputs.get("Emission Color") or node.inputs.get("Emission")
-                em_str = node.inputs.get("Emission Strength")
-                if em_col is not None:
-                    ec = em_col.default_value
-                    st = float(em_str.default_value) if em_str is not None else 0.0
-                    emission = (float(ec[0]) * st, float(ec[1]) * st, float(ec[2]) * st)
-                return base, roughness, metallic, emission
-            if node.type == "EMISSION":
-                c = node.inputs["Color"].default_value
-                st = float(node.inputs["Strength"].default_value)
-                return (0.05, 0.05, 0.05), 0.5, 0.0, (float(c[0]) * st, float(c[1]) * st, float(c[2]) * st)
 
-    dc = getattr(mat, "diffuse_color", (0.72, 0.72, 0.72, 1.0))
-    return (float(dc[0]), float(dc[1]), float(dc[2])), float(getattr(mat, "roughness", 0.45)), float(getattr(mat, "metallic", 0.0)), emission
+def _find_normal_strength(normal_socket) -> float:
+    if normal_socket is None or not normal_socket.is_linked:
+        return 1.0
+    node = normal_socket.links[0].from_node
+    if node is not None and node.type == "NORMAL_MAP":
+        st = node.inputs.get("Strength")
+        if st is not None:
+            return float(st.default_value)
+    return 1.0
+
+
+def _extract_image_rgba8(img):
+    """Extracts a Blender Image to compact (w, h, uint8 RGBA) array via vectorized NumPy."""
+    if img is None:
+        return None
+    w, h = img.size[0], img.size[1]
+    if w <= 0 or h <= 0:
+        return None
+    try:
+        pix_len = w * h * 4
+        buf = np.empty(pix_len, dtype=np.float32)
+        img.pixels.foreach_get(buf)
+        arr = buf.reshape((h, w, 4))
+        # Fast stride downsample in NumPy if source texture > 1024px to keep scene sync snappy
+        if w > 1024 or h > 1024:
+            sx = max(1, w // 512)
+            sy = max(1, h // 512)
+            arr = arr[::sy, ::sx, :]
+            h, w = arr.shape[0], arr.shape[1]
+        rgba8 = np.clip(arr * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        return w, h, rgba8
+    except Exception:
+        return None
+
+
+def _extract_image_rgba32f(img):
+    """Extracts an HDRI Environment Image to (w, h, float32 RGBA)."""
+    if img is None:
+        return None
+    w, h = img.size[0], img.size[1]
+    if w <= 0 or h <= 0:
+        return None
+    try:
+        buf = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(buf)
+        arr = buf.reshape((h, w, 4))
+        if w > 1024 or h > 512:
+            sx = max(1, w // 1024)
+            sy = max(1, h // 512)
+            arr = arr[::sy, ::sx, :]
+            h, w = arr.shape[0], arr.shape[1]
+        return w, h, np.ascontiguousarray(arr, dtype=np.float32)
+    except Exception:
+        return None
+
+
+class _MaterialRegistry:
+    def __init__(self, engine_handle):
+        self.eng = engine_handle
+        self.color_tex_cache = {}
+        self.data_tex_cache = {}
+        self.mat_cache = {}
+
+    def _upload_color_tex(self, img) -> int:
+        if img is None:
+            return -1
+        key = img.as_pointer()
+        if key in self.color_tex_cache:
+            return self.color_tex_cache[key]
+        extracted = _extract_image_rgba8(img)
+        if extracted is None:
+            self.color_tex_cache[key] = -1
+            return -1
+        w, h, rgba8 = extracted
+        idx = self.eng.push_color_texture(w, h, rgba8)
+        self.color_tex_cache[key] = idx
+        return idx
+
+    def _upload_data_tex(self, img) -> int:
+        if img is None:
+            return -1
+        key = img.as_pointer()
+        if key in self.data_tex_cache:
+            return self.data_tex_cache[key]
+        extracted = _extract_image_rgba8(img)
+        if extracted is None:
+            self.data_tex_cache[key] = -1
+            return -1
+        w, h, rgba8 = extracted
+        idx = self.eng.push_data_texture(w, h, rgba8)
+        self.data_tex_cache[key] = idx
+        return idx
+
+    def get_or_register(self, mat) -> int:
+        key = mat.as_pointer() if mat is not None else 0
+        if key in self.mat_cache:
+            return self.mat_cache[key]
+
+        desc = NarcMaterialDesc()
+        desc.base_color = (ctypes.c_float * 3)(0.72, 0.72, 0.72)
+        desc.alpha = 1.0
+        desc.emission = (ctypes.c_float * 3)(0.0, 0.0, 0.0)
+        desc.sss_weight = 0.0
+        desc.roughness = 0.45
+        desc.metallic = 0.0
+        desc.normal_strength = 1.0
+        desc.alpha_cutoff = 0.0
+        desc.albedo_tex = -1
+        desc.normal_tex = -1
+        desc.roughness_tex = -1
+        desc.metallic_tex = -1
+        desc.emission_tex = -1
+        desc.alpha_tex = -1
+
+        if mat is not None and mat.use_nodes and mat.node_tree is not None:
+            bsdf = None
+            emis_node = None
+            for node in mat.node_tree.nodes:
+                if node.type == "BSDF_PRINCIPLED":
+                    bsdf = node
+                    break
+                if node.type == "EMISSION":
+                    emis_node = node
+
+            if bsdf is not None:
+                bc_in = bsdf.inputs.get("Base Color")
+                if bc_in is not None:
+                    img = _find_upstream_image(bc_in)
+                    if img is not None:
+                        desc.albedo_tex = self._upload_color_tex(img)
+                        desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                    else:
+                        c = bc_in.default_value
+                        desc.base_color = (ctypes.c_float * 3)(float(c[0]), float(c[1]), float(c[2]))
+
+                rg_in = bsdf.inputs.get("Roughness")
+                if rg_in is not None:
+                    desc.roughness = float(rg_in.default_value)
+                    img = _find_upstream_image(rg_in)
+                    if img is not None:
+                        desc.roughness_tex = self._upload_data_tex(img)
+
+                mt_in = bsdf.inputs.get("Metallic")
+                if mt_in is not None:
+                    desc.metallic = float(mt_in.default_value)
+                    img = _find_upstream_image(mt_in)
+                    if img is not None:
+                        desc.metallic_tex = self._upload_data_tex(img)
+
+                nm_in = bsdf.inputs.get("Normal")
+                if nm_in is not None and nm_in.is_linked:
+                    img = _find_upstream_image(nm_in)
+                    if img is not None:
+                        desc.normal_tex = self._upload_data_tex(img)
+                        desc.normal_strength = _find_normal_strength(nm_in)
+
+                al_in = bsdf.inputs.get("Alpha")
+                if al_in is not None:
+                    desc.alpha = float(al_in.default_value)
+                    img = _find_upstream_image(al_in)
+                    if img is not None:
+                        desc.alpha_tex = self._upload_data_tex(img)
+                        desc.alpha_cutoff = 0.35
+                    elif desc.alpha < 0.99:
+                        desc.alpha_cutoff = 0.35
+
+                sss_in = bsdf.inputs.get("Subsurface Weight") or bsdf.inputs.get("Subsurface")
+                if sss_in is not None:
+                    desc.sss_weight = float(sss_in.default_value)
+
+                em_col = bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")
+                em_str = bsdf.inputs.get("Emission Strength")
+                st = float(em_str.default_value) if em_str is not None else 0.0
+                if em_col is not None and st > 0.0:
+                    img = _find_upstream_image(em_col)
+                    if img is not None:
+                        desc.emission_tex = self._upload_color_tex(img)
+                        desc.emission = (ctypes.c_float * 3)(st, st, st)
+                    else:
+                        ec = em_col.default_value
+                        desc.emission = (ctypes.c_float * 3)(
+                            float(ec[0]) * st, float(ec[1]) * st, float(ec[2]) * st
+                        )
+            elif emis_node is not None:
+                c = emis_node.inputs["Color"].default_value
+                st = float(emis_node.inputs["Strength"].default_value)
+                desc.base_color = (ctypes.c_float * 3)(0.05, 0.05, 0.05)
+                desc.emission = (ctypes.c_float * 3)(float(c[0]) * st, float(c[1]) * st, float(c[2]) * st)
+        elif mat is not None:
+            dc = getattr(mat, "diffuse_color", (0.72, 0.72, 0.72, 1.0))
+            desc.base_color = (ctypes.c_float * 3)(float(dc[0]), float(dc[1]), float(dc[2]))
+            desc.roughness = float(getattr(mat, "roughness", 0.45))
+            desc.metallic = float(getattr(mat, "metallic", 0.0))
+
+        mat_id = self.eng.push_material(desc)
+        self.mat_cache[key] = mat_id
+        return mat_id
 
 
 def extract_world_sky(scene):
-    """Returns (horizon_rgb, zenith_rgb, strength)."""
+    """Returns (horizon_rgb, zenith_rgb, strength, env_image_or_none)."""
     horizon = (0.14, 0.16, 0.22)
     zenith = (0.28, 0.36, 0.52)
     strength = 0.65
+    env_img = None
 
     world = scene.world
     if world is None:
-        return horizon, zenith, strength
+        return horizon, zenith, strength, None
 
     if world.use_nodes and world.node_tree is not None:
+        for node in world.node_tree.nodes:
+            if node.type == "TEX_ENVIRONMENT" and node.image is not None:
+                env_img = node.image
         for node in world.node_tree.nodes:
             if node.type == "BACKGROUND":
                 col = node.inputs["Color"].default_value
@@ -61,17 +249,15 @@ def extract_world_sky(scene):
                 r, g, b = float(col[0]), float(col[1]), float(col[2])
                 horizon = (r * 0.85, g * 0.88, b * 0.92)
                 zenith = (min(r * 1.15 + 0.03, 1.5), min(g * 1.18 + 0.04, 1.5), min(b * 1.25 + 0.06, 1.5))
-                return horizon, zenith, max(st, 0.0)
+                return horizon, zenith, max(st, 0.0), env_img
 
     c = getattr(world, "color", (0.12, 0.14, 0.18))
-    return (float(c[0]), float(c[1]), float(c[2])), (float(c[0]) * 1.2, float(c[1]) * 1.25, float(c[2]) * 1.35), 0.8
+    return (float(c[0]), float(c[1]), float(c[2])), (float(c[0]) * 1.2, float(c[1]) * 1.25, float(c[2]) * 1.35), 0.8, env_img
 
 
 def sync_lights(engine_handle, depsgraph):
     """Uploads all visible Blender lights to the GPU dynamic light buffer."""
     engine_handle.clear_lights()
-    light_sig = []
-
     for inst in depsgraph.object_instances:
         obj = inst.object
         if obj.type != "LIGHT":
@@ -82,7 +268,6 @@ def sync_lights(engine_handle, depsgraph):
 
         mat = inst.matrix_world
         pos = mat.translation
-        # Blender lights point along local -Z
         direction = (mat.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
         col = ldata.color
         energy = float(ldata.energy)
@@ -91,7 +276,7 @@ def sync_lights(engine_handle, depsgraph):
         if ltype == "SUN":
             kind = 1
             power = energy
-            radius = 0.1
+            radius = float(getattr(ldata, "angle", 0.05)) * 10.0
             cos_out, cos_in = 0.0, 1.0
         elif ltype == "SPOT":
             kind = 3
@@ -118,124 +303,185 @@ def sync_lights(engine_handle, depsgraph):
             (direction.x, direction.y, direction.z),
             (col.r, col.g, col.b),
             power,
-            radius,
+            max(radius, 0.05),
             cos_out,
             cos_in,
         )
-        light_sig.append((
-            kind,
-            round(pos.x, 3), round(pos.y, 3), round(pos.z, 3),
-            round(direction.x, 3), round(direction.y, 3), round(direction.z, 3),
-            round(col.r, 3), round(col.g, 3), round(col.b, 3),
-            round(power, 2),
-        ))
 
     engine_handle.upload_lights()
-    return tuple(light_sig)
+
+
+def _extract_mesh_slots(mesh, engine_handle):
+    """Extracts indexed geometry per material slot with seam-accurate UVs and flat/smooth normals.
+    Returns dict[slot_idx -> mesh_id].
+    """
+    mesh.calc_loop_triangles()
+    num_tris = len(mesh.loop_triangles)
+    num_verts = len(mesh.vertices)
+    if num_tris == 0 or num_verts == 0:
+        return {}
+
+    v_co = np.empty(num_verts * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", v_co)
+    v_co = v_co.reshape((num_verts, 3))
+
+    v_nrm = np.empty(num_verts * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("normal", v_nrm)
+    v_nrm = v_nrm.reshape((num_verts, 3))
+
+    tri_verts = np.empty(num_tris * 3, dtype=np.uint32)
+    mesh.loop_triangles.foreach_get("vertices", tri_verts)
+    tri_verts = tri_verts.reshape((num_tris, 3))
+
+    mat_indices = np.empty(num_tris, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("material_index", mat_indices)
+
+    uv_layer = mesh.uv_layers.active
+    num_loops = len(mesh.loops)
+    has_uv = uv_layer is not None and num_loops > 0
+
+    slot_to_mesh_id = {}
+    unique_slots = np.unique(mat_indices)
+
+    # For massive sculpted meshes (> 300k tris), stay strictly vertex-indexed (5x less memory!)
+    if num_tris > 300_000:
+        v_uv = np.zeros((num_verts, 2), dtype=np.float32)
+        if has_uv:
+            loop_verts = np.empty(num_loops, dtype=np.uint32)
+            mesh.loops.foreach_get("vertex_index", loop_verts)
+            loop_uv = np.empty(num_loops * 2, dtype=np.float32)
+            uv_layer.data.foreach_get("uv", loop_uv)
+            v_uv[loop_verts] = loop_uv.reshape((num_loops, 2))
+
+        for slot_idx in unique_slots:
+            mask = mat_indices == slot_idx
+            slot_tris = tri_verts[mask]
+            if slot_tris.size == 0:
+                continue
+            used_verts, inv_idx = np.unique(slot_tris.ravel(), return_inverse=True)
+            sub_pos = v_co[used_verts]
+            sub_nrm = v_nrm[used_verts]
+            sub_uv = v_uv[used_verts]
+            mid = engine_handle.push_mesh_data(
+                sub_pos.ravel(), sub_nrm.ravel(), sub_uv.ravel(), inv_idx.astype(np.uint32)
+            )
+            if mid >= 0:
+                slot_to_mesh_id[int(slot_idx)] = mid
+        return slot_to_mesh_id
+
+    # For standard meshes (<= 300k tris): exact per-loop UV seams + exact smooth/flat normals!
+    tri_loops = np.empty(num_tris * 3, dtype=np.uint32)
+    mesh.loop_triangles.foreach_get("loops", tri_loops)
+    tri_loops = tri_loops.reshape((num_tris, 3))
+
+    if has_uv:
+        loop_uv = np.empty(num_loops * 2, dtype=np.float32)
+        uv_layer.data.foreach_get("uv", loop_uv)
+        loop_uv = loop_uv.reshape((num_loops, 2))
+    else:
+        loop_uv = np.zeros((max(num_loops, 1), 2), dtype=np.float32)
+
+    poly_indices = np.empty(num_tris, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("polygon_index", poly_indices)
+    num_polys = len(mesh.polygons)
+    if num_polys > 0:
+        poly_smooth = np.empty(num_polys, dtype=bool)
+        mesh.polygons.foreach_get("use_smooth", poly_smooth)
+        tri_smooth = poly_smooth[np.clip(poly_indices, 0, num_polys - 1)]
+    else:
+        tri_smooth = np.ones(num_tris, dtype=bool)
+
+    for slot_idx in unique_slots:
+        mask = mat_indices == slot_idx
+        t_v = tri_verts[mask]
+        t_l = tri_loops[mask]
+        t_sm = tri_smooth[mask]
+        n_t = t_v.shape[0]
+        if n_t == 0:
+            continue
+
+        pos = v_co[t_v]  # (T, 3, 3)
+        nrm = v_nrm[t_v]  # (T, 3, 3)
+        uv = loop_uv[t_l] if has_uv else np.zeros((n_t, 3, 2), dtype=np.float32)
+
+        if not np.all(t_sm):
+            e1 = pos[:, 1, :] - pos[:, 0, :]
+            e2 = pos[:, 2, :] - pos[:, 0, :]
+            fn = np.cross(e1, e2)
+            fn_len = np.linalg.norm(fn, axis=1, keepdims=True)
+            fn = np.divide(fn, np.maximum(fn_len, 1e-6))
+            flat_mask = ~t_sm
+            nrm[flat_mask] = fn[flat_mask, np.newaxis, :]
+
+        idx = np.arange(n_t * 3, dtype=np.uint32)
+        mid = engine_handle.push_mesh_data(pos.ravel(), nrm.ravel(), uv.ravel(), idx)
+        if mid >= 0:
+            slot_to_mesh_id[int(slot_idx)] = mid
+
+    return slot_to_mesh_id
 
 
 def sync_geometry_and_bake(engine_handle, depsgraph, scene, bake_spp: int, gi_intensity: float):
-    """Extracts evaluated Blender meshes via NumPy, builds GPU BVH, and bakes FP16 Radiance Cascades."""
+    """Synchronizes indexed meshes, GPU instances, image textures, HDRI, lights, and bakes FP16 Cascades."""
     engine_handle.begin_scene()
+    mat_reg = _MaterialRegistry(engine_handle)
+
+    # Deduplicate shared mesh data blocks across Blender instances (true GPU instancing!)
+    mesh_data_cache = {}  # data_ptr -> dict[slot_idx -> mesh_id]
 
     for inst in depsgraph.object_instances:
         obj = inst.object
         if obj.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
             continue
-        if obj.display_type == "WIRE" or obj.display_type == "BOUNDS":
+        if obj.display_type in {"WIRE", "BOUNDS"}:
             continue
 
-        eval_obj = obj
-        try:
-            mesh = eval_obj.to_mesh()
-        except Exception:
-            continue
-        if mesh is None:
-            continue
+        data_ptr = obj.data.as_pointer() if obj.data is not None else 0
+        use_cache = (obj.type == "MESH") and (len(obj.modifiers) == 0) and (data_ptr != 0)
 
-        try:
-            mesh.calc_loop_triangles()
-            num_tris = len(mesh.loop_triangles)
-            num_verts = len(mesh.vertices)
-            if num_tris == 0 or num_verts == 0:
-                continue
-
-            # Extract vertex positions & normals in vectorized NumPy
-            v_co = np.empty(num_verts * 3, dtype=np.float32)
-            mesh.vertices.foreach_get("co", v_co)
-            v_co = v_co.reshape((num_verts, 3))
-
-            v_nrm = np.empty(num_verts * 3, dtype=np.float32)
-            mesh.vertices.foreach_get("normal", v_nrm)
-            v_nrm = v_nrm.reshape((num_verts, 3))
-
-            mat_np = np.array(inst.matrix_world, dtype=np.float32)
-            rot3 = mat_np[:3, :3]
-            trans = mat_np[:3, 3]
-            world_co = v_co @ rot3.T + trans
-
-            # Normal matrix = inverse-transpose of upper 3x3
+        if use_cache and data_ptr in mesh_data_cache:
+            slot_meshes = mesh_data_cache[data_ptr]
+        else:
             try:
-                nrm_mat = np.linalg.inv(rot3).T
-            except np.linalg.LinAlgError:
-                nrm_mat = rot3
-            world_nrm = v_nrm @ nrm_mat.T
-            lengths = np.linalg.norm(world_nrm, axis=1, keepdims=True)
-            world_nrm = np.divide(world_nrm, np.maximum(lengths, 1e-6))
+                mesh = obj.to_mesh()
+            except Exception:
+                continue
+            if mesh is None:
+                continue
+            try:
+                slot_meshes = _extract_mesh_slots(mesh, engine_handle)
+            finally:
+                obj.to_mesh_clear()
+            if use_cache:
+                mesh_data_cache[data_ptr] = slot_meshes
 
-            tri_verts = np.empty(num_tris * 3, dtype=np.int32)
-            mesh.loop_triangles.foreach_get("vertices", tri_verts)
-            tri_verts = tri_verts.reshape((num_tris, 3))
+        if not slot_meshes:
+            continue
 
-            mat_indices = np.empty(num_tris, dtype=np.int32)
-            mesh.loop_triangles.foreach_get("material_index", mat_indices)
+        mat_np = np.array(inst.matrix_world, dtype=np.float32)
+        model_col_major = np.ascontiguousarray(mat_np.T.reshape(16), dtype=np.float32)
+        slots = obj.material_slots
 
-            # Use polygon flat normals when face is flat shaded
-            poly_indices = np.empty(num_tris, dtype=np.int32)
-            mesh.loop_triangles.foreach_get("polygon_index", poly_indices)
-            num_polys = len(mesh.polygons)
-            if num_polys > 0:
-                poly_smooth = np.empty(num_polys, dtype=bool)
-                mesh.polygons.foreach_get("use_smooth", poly_smooth)
-                tri_smooth = poly_smooth[np.clip(poly_indices, 0, num_polys - 1)]
-            else:
-                tri_smooth = np.ones(num_tris, dtype=bool)
-
-            tri_pos = world_co[tri_verts]  # (T, 3, 3)
-            tri_nrm = world_nrm[tri_verts]  # (T, 3, 3)
-
-            if not np.all(tri_smooth):
-                e1 = tri_pos[:, 1, :] - tri_pos[:, 0, :]
-                e2 = tri_pos[:, 2, :] - tri_pos[:, 0, :]
-                flat_n = np.cross(e1, e2)
-                fn_len = np.linalg.norm(flat_n, axis=1, keepdims=True)
-                flat_n = np.divide(flat_n, np.maximum(fn_len, 1e-6))
-                flat_mask = ~tri_smooth
-                tri_nrm[flat_mask] = flat_n[flat_mask, np.newaxis, :]
-
-            materials = eval_obj.material_slots
-            unique_slots = np.unique(mat_indices)
-            for slot_idx in unique_slots:
-                mask = mat_indices == slot_idx
-                mat = materials[slot_idx].material if 0 <= slot_idx < len(materials) else None
-                base, rough, metal, emis = extract_material_params(mat)
-                engine_handle.push_triangles(
-                    tri_pos[mask].reshape(-1),
-                    tri_nrm[mask].reshape(-1),
-                    base,
-                    rough,
-                    metal,
-                    emis,
-                )
-        finally:
-            eval_obj.to_mesh_clear()
+        for slot_idx, mesh_id in slot_meshes.items():
+            mat = slots[slot_idx].material if 0 <= slot_idx < len(slots) else None
+            mat_id = mat_reg.get_or_register(mat)
+            engine_handle.push_mesh_instance(mesh_id, mat_id, model_col_major)
 
     sync_lights(engine_handle, depsgraph)
-    sky_h, sky_z, sky_str = extract_world_sky(scene)
+
+    sky_h, sky_z, sky_str, env_img = extract_world_sky(scene)
+    if env_img is not None:
+        hdri = _extract_image_rgba32f(env_img)
+        if hdri is not None:
+            hw, hh, h_arr = hdri
+            engine_handle.set_env_hdri(hw, hh, h_arr)
+
     engine_handle.commit_scene_and_bake(sky_h, sky_z, sky_str, gi_intensity, bake_spp)
 
 
-def _make_principled_mat(name, base_color, roughness=0.45, metallic=0.0, emission=None, emission_strength=0.0):
+def _make_principled_mat(
+    name, base_color, roughness=0.45, metallic=0.0, sss=0.0, emission=None, emission_strength=0.0
+):
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     bsdf = None
@@ -247,6 +493,9 @@ def _make_principled_mat(name, base_color, roughness=0.45, metallic=0.0, emissio
         bsdf.inputs["Base Color"].default_value = (*base_color, 1.0)
         bsdf.inputs["Roughness"].default_value = roughness
         bsdf.inputs["Metallic"].default_value = metallic
+        sss_in = bsdf.inputs.get("Subsurface Weight") or bsdf.inputs.get("Subsurface")
+        if sss_in is not None:
+            sss_in.default_value = sss
         if emission is not None and emission_strength > 0.0:
             em_in = bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")
             if em_in is not None:
@@ -265,7 +514,6 @@ def create_narc_test_scene(context):
     scene = context.scene
     scene.render.engine = "NARC_RC"
 
-    # World sky
     if scene.world is None:
         scene.world = bpy.data.worlds.new("NARC_World")
     scene.world.use_nodes = True
@@ -276,10 +524,11 @@ def create_narc_test_scene(context):
 
     mat_floor = _make_principled_mat("NARC_Floor", (0.58, 0.56, 0.53), roughness=0.22)
     mat_marble = _make_principled_mat("NARC_Marble", (0.82, 0.79, 0.74), roughness=0.28)
+    mat_jade_sss = _make_principled_mat("NARC_WarmMarbleSSS", (0.84, 0.74, 0.66), roughness=0.32, sss=0.45)
     mat_terracotta = _make_principled_mat("NARC_WarmWall", (0.78, 0.24, 0.14), roughness=0.72)
     mat_cobalt = _make_principled_mat("NARC_CoolWall", (0.16, 0.36, 0.78), roughness=0.72)
     mat_back = _make_principled_mat("NARC_BackWall", (0.76, 0.74, 0.70), roughness=0.68)
-    mat_brass = _make_principled_mat("NARC_Brass", (0.88, 0.68, 0.34), roughness=0.18, metallic=0.92)
+    mat_brass = _make_principled_mat("NARC_Brass", (0.88, 0.68, 0.34), roughness=0.16, metallic=0.94)
     mat_skylight = _make_principled_mat(
         "NARC_Skylight", (0.95, 0.96, 1.0), roughness=0.5, emission=(1.0, 0.96, 0.88), emission_strength=6.5
     )
@@ -292,19 +541,17 @@ def create_narc_test_scene(context):
         ob.data.materials.append(mat)
         return ob
 
-    # Architectural hall (Z-up: X in [-6, 6], Y in [-8, 8], Z in [0, 5.5])
     add_box("Hall_Floor", (0.0, 0.0, -0.1), (12.0, 16.0, 0.2), mat_floor)
     add_box("Hall_Ceiling", (0.0, 0.0, 5.6), (12.0, 16.0, 0.2), mat_back)
     add_box("Hall_Wall_Left_Warm", (-6.0, 0.0, 2.75), (0.2, 16.0, 5.5), mat_terracotta)
     add_box("Hall_Wall_Right_Cool", (6.0, 0.0, 2.75), (0.2, 16.0, 5.5), mat_cobalt)
     add_box("Hall_Wall_Back", (0.0, 8.0, 2.75), (12.0, 0.2, 5.5), mat_back)
 
-    # Emissive ceiling skylight panels for soft bounced GI
     for y in (-3.5, 0.5, 4.5):
         add_box(f"Skylight_{y:.1f}", (0.0, y, 5.42), (3.2, 2.2, 0.08), mat_skylight)
 
-    # 16 instanced colonnade columns flanking the nave
-    bpy.ops.mesh.primitive_cylinder_add(vertices=20, radius=0.34, depth=5.5, location=(-3.2, -5.0, 2.75))
+    # 16 true GPU-instanced colonnade columns (sharing 1 single mesh data block!)
+    bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.34, depth=5.5, location=(-3.2, -5.0, 2.75))
     col_template = context.active_object
     col_template.name = "Colonnade_Pillar_0"
     col_template.data.materials.append(mat_marble)
@@ -322,37 +569,34 @@ def create_narc_test_scene(context):
             context.collection.objects.link(ob)
             idx += 1
 
-    # Central hero Suzanne + metallic brass sphere on pedestal
     add_box("Hero_Plinth", (0.0, 1.5, 0.45), (2.2, 2.2, 0.9), mat_marble)
 
     bpy.ops.mesh.primitive_monkey_add(size=1.35, location=(-0.45, 1.4, 1.55))
     suzanne = context.active_object
     suzanne.name = "Hero_Suzanne"
     suzanne.rotation_euler = (math.radians(15.0), 0.0, math.radians(-22.0))
-    suzanne.data.materials.append(mat_marble)
+    suzanne.data.materials.append(mat_jade_sss)
     bpy.ops.object.shade_smooth()
 
-    bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=0.55, location=(0.85, 1.7, 1.45))
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=36, ring_count=18, radius=0.55, location=(0.85, 1.7, 1.45))
     sphere = context.active_object
     sphere.name = "Hero_Brass_Sphere"
     sphere.data.materials.append(mat_brass)
     bpy.ops.object.shade_smooth()
 
-    # Dynamic warm key light casting live BVH ray-traced shadows
-    bpy.ops.object.light_add(type="POINT", location=(1.8, -1.6, 3.4))
+    bpy.ops.object.light_add(type="AREA", location=(1.8, -1.6, 3.4))
     key_light = context.active_object
     key_light.name = "NARC_Key_Light"
-    key_light.data.energy = 650.0
+    key_light.data.energy = 680.0
+    key_light.data.size = 0.85
     key_light.data.color = (1.0, 0.86, 0.68)
 
-    # Camera framing the colonnade and hero objects
     bpy.ops.object.camera_add(location=(0.0, -6.2, 2.3), rotation=(math.radians(81.0), 0.0, 0.0))
     cam = context.active_object
     cam.name = "NARC_Camera"
     cam.data.lens = 28.0
     scene.camera = cam
 
-    # Switch any active 3D viewport to RENDERED shading
     for area in context.screen.areas:
         if area.type == "VIEW_3D":
             for space in area.spaces:
