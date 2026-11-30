@@ -48,9 +48,10 @@ def _tag_redraw(self, context):
 def _on_bake_param_changed(self, context):
     try:
         eng = NarcEngineHandle.get()
-        if eng.scene_synced and context.scene is not None:
-            sky_h, sky_z, sky_str, _ = extract_world_sky(context.scene)
-            eng.rebake_cascades(sky_h, sky_z, sky_str, self.gi_intensity, self.bake_spp)
+        with eng.lock:
+            if eng.scene_synced and context.scene is not None:
+                sky_h, sky_z, sky_str, _ = extract_world_sky(context.scene)
+                eng.rebake_cascades(sky_h, sky_z, sky_str, self.gi_intensity, self.bake_spp)
     except Exception:
         pass
     _tag_redraw(self, context)
@@ -254,7 +255,6 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
 
         eng = NarcEngineHandle.get()
         props = scene.narc_rc
-        sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
 
         cam = scene.camera
         if cam is None:
@@ -272,13 +272,16 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
 
         rgba8 = self._ensure_rgba_buf(width, height)
         total_spp = max(1, int(props.f12_samples))
-        for s in range(1, total_spp + 1):
-            if self.test_break():
-                break
-            self._frame_counter += 1
-            cfg = _build_render_config(scene, view_mat, proj_mat, self._frame_counter, s)
-            eng.render_rgba8(width, height, cfg, rgba8)
-            self.update_progress(s / total_spp)
+        with eng.lock:
+            sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
+            for s in range(1, total_spp + 1):
+                if self.test_break():
+                    break
+                self._frame_counter += 1
+                cfg = _build_render_config(scene, view_mat, proj_mat, self._frame_counter, s)
+                eng.render_rgba8(width, height, cfg, rgba8)
+                self.update_progress(s / total_spp)
+            eng.accum_count = 0
 
         srgb_f = rgba8.astype(np.float32) * (1.0 / 255.0)
         linear_rgb = np.where(
@@ -319,11 +322,12 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
                     need_full_rebuild = True
                     break
 
-        if need_full_rebuild:
-            sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
-        elif only_lights_dirty:
-            sync_lights(eng, depsgraph)
-            eng.accum_count = 0
+        with eng.lock:
+            if need_full_rebuild:
+                sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
+            elif only_lights_dirty:
+                sync_lights(eng, depsgraph)
+                eng.accum_count = 0
 
     def view_draw(self, context, depsgraph):
         region = context.region
@@ -334,30 +338,47 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
         scene = depsgraph.scene
         props = scene.narc_rc
         eng = NarcEngineHandle.get()
-        if not eng.scene_synced:
-            sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
-
         scale = float(props.viewport_scale)
         rw = max(64, int(region.width * scale))
         rh = max(64, int(region.height * scale))
 
-        cam_sig = _camera_signature(rv3d.view_matrix, rv3d.window_matrix, rw, rh)
-        if cam_sig != self._last_cam_sig:
-            eng.accum_count = 0
-            self._last_cam_sig = cam_sig
+        # Non-blocking lock in viewport: if F12 render thread currently owns the GPU engine,
+        # reuse last viewport buffer instead of stalling or racing on mapped buffers.
+        acquired = eng.lock.acquire(blocking=False)
+        if not acquired:
+            if self._rgba_buf is not None and self._buf_dims[0] > 0:
+                bw, bh = self._buf_dims
+                gpu_buf = gpu.types.Buffer("FLOAT", bw * bh * 4, self._float_buf.ravel())
+                tex = gpu.types.GPUTexture((bw, bh), format="RGBA8", data=gpu_buf)
+                gpu.state.blend_set("NONE")
+                draw_texture_2d(tex, (0.0, 0.0), float(region.width), float(region.height))
+            return
 
-        max_taa = max(1, int(props.taa_samples))
-        if props.render_mode == "HEATMAP":
-            eng.accum_count = 1
-        else:
-            eng.accum_count = min(eng.accum_count + 1, max_taa)
+        try:
+            if not eng.scene_synced:
+                sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
 
-        self._frame_counter += 1
-        cfg = _build_render_config(
-            scene, rv3d.view_matrix, rv3d.window_matrix, self._frame_counter, eng.accum_count
-        )
-        rgba8 = self._ensure_rgba_buf(rw, rh)
-        eng.render_rgba8(rw, rh, cfg, rgba8)
+            cam_sig = _camera_signature(rv3d.view_matrix, rv3d.window_matrix, rw, rh)
+            if cam_sig != self._last_cam_sig:
+                eng.accum_count = 0
+                self._last_cam_sig = cam_sig
+
+            max_taa = max(1, int(props.taa_samples))
+            if props.render_mode == "HEATMAP":
+                eng.accum_count = 1
+            else:
+                eng.accum_count = min(eng.accum_count + 1, max_taa)
+
+            self._frame_counter += 1
+            cfg = _build_render_config(
+                scene, rv3d.view_matrix, rv3d.window_matrix, self._frame_counter, eng.accum_count
+            )
+            rgba8 = self._ensure_rgba_buf(rw, rh)
+            eng.render_rgba8(rw, rh, cfg, rgba8)
+            stats = eng.get_stats()
+            cur_accum = int(eng.accum_count)
+        finally:
+            eng.lock.release()
 
         # Blit directly into Blender 3D Viewport via gpu.types.GPUTexture (Blender 5.2 requires FLOAT buffer)
         np.multiply(rgba8, np.float32(1.0 / 255.0), out=self._float_buf)
@@ -366,7 +387,6 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
         gpu.state.blend_set("NONE")
         draw_texture_2d(tex, (0.0, 0.0), float(region.width), float(region.height))
 
-        stats = eng.get_stats()
         ms = max(float(stats.last_frame_ms), 0.01)
         fps = 1000.0 / ms
         header_msg = tr(
@@ -374,7 +394,7 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
             scene=scene,
             ms=ms,
             fps=fps,
-            spp=int(eng.accum_count),
+            spp=cur_accum,
             max_spp=max_taa,
             bake=float(stats.last_bake_ms),
             vram=float(stats.cache_vram_mb),
@@ -384,7 +404,7 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
         self.update_stats(header_msg, "")
 
         # Continue progressive TAA + soft-shadow convergence while camera is still
-        if eng.accum_count < max_taa and props.render_mode != "HEATMAP":
+        if cur_accum < max_taa and props.render_mode != "HEATMAP":
             self.tag_redraw()
 
 
@@ -397,7 +417,8 @@ class NARC_OT_rebake_cascades(bpy.types.Operator):
         depsgraph = context.evaluated_depsgraph_get()
         scene = context.scene
         props = scene.narc_rc
-        sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
+        with eng.lock:
+            sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
         _tag_redraw(self, context)
         return {"FINISHED"}
 

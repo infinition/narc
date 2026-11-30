@@ -1,4 +1,5 @@
 import ctypes
+import threading
 from pathlib import Path
 import numpy as np
 
@@ -103,6 +104,7 @@ class NarcEngineHandle:
             raise RuntimeError("Failed to initialize Metal GPU device in libnarc_blender.dylib")
         self.scene_synced = False
         self.accum_count = 0
+        self.lock = threading.RLock()
 
     def _bind_signatures(self):
         c_vp = ctypes.c_void_p
