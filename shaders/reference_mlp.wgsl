@@ -4,6 +4,7 @@ struct FrameUniforms {
     light_pos_intensity: vec4<f32>,
     light_color_exposure: vec4<f32>,
     flags: vec4<u32>,
+    flags2: vec4<u32>,
     params: vec4<f32>,
 };
 
@@ -37,6 +38,17 @@ struct MlpWeights {
 @group(0) @binding(3) var gb_pos_rough: texture_2d<f32>;
 @group(0) @binding(4) var gb_normal_mask: texture_2d<f32>;
 @group(0) @binding(5) var out_irradiance: texture_storage_2d<rgba16float, write>;
+
+const HALL_HALF: f32 = 30.0;
+const HALL_HEIGHT: f32 = 12.0;
+const PILLAR_HEIGHT: f32 = 9.2;
+const PILLAR_RADIUS: f32 = 0.37;
+const PILLAR_FIRST_X: f32 = 3.2;
+const PILLAR_STEP_X: f32 = 1.62;
+const PILLAR_START_Z: f32 = -27.2;
+const PILLAR_STEP_Z: f32 = 1.70;
+const PILLAR_ROWS: i32 = 32;
+const BAKE_ACTIVE_RANKS: i32 = 8;
 
 fn silu(x: f32) -> f32 {
     let xc = clamp(x, -12.0, 12.0);
@@ -124,6 +136,171 @@ fn eval_teacher_mlp(pos_norm: vec3<f32>, normal: vec3<f32>, view_dir: vec3<f32>,
     return vec3<f32>(soft_pos(o0), soft_pos(o1), soft_pos(o2));
 }
 
+fn intersect_pillar_cylinder(ro: vec3<f32>, rd: vec3<f32>, cx: f32, cz: f32, r: f32, t_max: f32) -> f32 {
+    let oc_x = ro.x - cx;
+    let oc_z = ro.z - cz;
+    let a = rd.x * rd.x + rd.z * rd.z;
+    if (a < 1e-6) {
+        return t_max;
+    }
+    let b = oc_x * rd.x + oc_z * rd.z;
+    let c = oc_x * oc_x + oc_z * oc_z - r * r;
+    let disc = b * b - a * c;
+    if (disc < 0.0) {
+        return t_max;
+    }
+    let t = (-b - sqrt(disc)) / a;
+    if (t > 0.04 && t < t_max) {
+        let hit_y = ro.y + rd.y * t;
+        if (hit_y >= 0.0 && hit_y <= PILLAR_HEIGHT) {
+            return t;
+        }
+    }
+    return t_max;
+}
+
+fn trace_colonnade_pillars(ro: vec3<f32>, rd: vec3<f32>, t_max: f32, active_ranks: i32) -> f32 {
+    var best_t = t_max;
+    let march_limit = min(t_max, 26.0);
+    let dt = march_limit / 16.0;
+
+    for (var s: i32 = 0; s < 16; s = s + 1) {
+        let t_sample = (f32(s) + 0.5) * dt;
+        if (t_sample >= best_t) {
+            break;
+        }
+        let px = ro.x + rd.x * t_sample;
+        let py = ro.y + rd.y * t_sample;
+        let pz = ro.z + rd.z * t_sample;
+        if (py < -0.5 || py > PILLAR_HEIGHT + 0.8) {
+            continue;
+        }
+
+        let side = select(-1.0, 1.0, px >= 0.0);
+        let rank_f = (abs(px) - PILLAR_FIRST_X) / PILLAR_STEP_X;
+        let r0 = clamp(i32(floor(rank_f)), 0, active_ranks - 1);
+        let row_f = (pz - PILLAR_START_Z) / PILLAR_STEP_Z - 0.5;
+        let z0 = clamp(i32(floor(row_f)), 0, PILLAR_ROWS - 1);
+
+        for (var dr: i32 = 0; dr <= 1; dr = dr + 1) {
+            let rk = r0 + dr;
+            if (rk < 0 || rk >= active_ranks) {
+                continue;
+            }
+            let cx = side * (PILLAR_FIRST_X + f32(rk) * PILLAR_STEP_X);
+            for (var dz: i32 = 0; dz <= 1; dz = dz + 1) {
+                let rw = z0 + dz;
+                if (rw < 0 || rw >= PILLAR_ROWS) {
+                    continue;
+                }
+                let cz = PILLAR_START_Z + (f32(rw) + 0.5) * PILLAR_STEP_Z;
+                let hit = intersect_pillar_cylinder(ro, rd, cx, cz, PILLAR_RADIUS, best_t);
+                if (hit < best_t) {
+                    best_t = hit;
+                }
+            }
+        }
+    }
+    return best_t;
+}
+
+fn eval_gi_ray(ro: vec3<f32>, rd: vec3<f32>, active_ranks: i32) -> vec3<f32> {
+    var t_hit = 100.0;
+    var hit_kind: u32 = 0u;
+
+    if (rd.y < -1e-4) {
+        let t = -ro.y / rd.y;
+        if (t > 0.02 && t < t_hit) {
+            t_hit = t;
+            hit_kind = 1u;
+        }
+    }
+    if (rd.y > 1e-4) {
+        let t = (HALL_HEIGHT - ro.y) / rd.y;
+        if (t > 0.02 && t < t_hit) {
+            t_hit = t;
+            hit_kind = 2u;
+        }
+    }
+    if (rd.z < -1e-4) {
+        let t = (-HALL_HALF - ro.z) / rd.z;
+        if (t > 0.02 && t < t_hit) {
+            t_hit = t;
+            hit_kind = 3u;
+        }
+    } else if (rd.z > 1e-4) {
+        let t = (HALL_HALF - ro.z) / rd.z;
+        if (t > 0.02 && t < t_hit) {
+            t_hit = t;
+            hit_kind = 4u;
+        }
+    }
+    if (abs(rd.x) > 1e-4) {
+        let target_x = select(-HALL_HALF, HALL_HALF, rd.x > 0.0);
+        let t = (target_x - ro.x) / rd.x;
+        if (t > 0.02 && t < t_hit) {
+            t_hit = t;
+            hit_kind = 5u;
+        }
+    }
+
+    let t_pillar = trace_colonnade_pillars(ro, rd, t_hit, active_ranks);
+    if (t_pillar < t_hit) {
+        let hit_p = ro + rd * t_pillar;
+        let nave_glow = exp(-abs(hit_p.x) * 0.14);
+        let height_grad = clamp(hit_p.y / PILLAR_HEIGHT, 0.0, 1.0);
+        return vec3<f32>(0.24, 0.22, 0.21) * (0.48 + 0.72 * nave_glow) * (0.65 + 0.45 * height_grad);
+    }
+
+    let hp = ro + rd * t_hit;
+    if (hit_kind == 1u) {
+        let nave_strip = pow(1.0 - clamp(abs(hp.x) / 4.2, 0.0, 1.0), 1.5);
+        let bay = fract((hp.z + 30.0) / 8.5);
+        let sun_patch = select(0.35, 1.0, bay > 0.18 && bay < 0.82);
+        return mix(vec3<f32>(0.22, 0.20, 0.19), vec3<f32>(0.86, 0.72, 0.52), nave_strip * sun_patch);
+    } else if (hit_kind == 2u) {
+        let bay = fract((hp.z + 30.0) / 8.5);
+        if (abs(hp.x) < 3.1 && bay > 0.18 && bay < 0.82) {
+            return vec3<f32>(1.55, 1.62, 1.85);
+        }
+        return vec3<f32>(0.14, 0.14, 0.17);
+    } else if (hit_kind == 3u) {
+        let h = clamp(hp.y / HALL_HEIGHT, 0.0, 1.0);
+        return vec3<f32>(0.76, 0.42, 0.22) * (0.55 + 0.45 * h);
+    } else if (hit_kind == 4u) {
+        let h = clamp(hp.y / HALL_HEIGHT, 0.0, 1.0);
+        return vec3<f32>(0.24, 0.44, 0.76) * (0.55 + 0.45 * h);
+    }
+    return vec3<f32>(0.26, 0.25, 0.27);
+}
+
+fn eval_colonnade_gi(world_pos: vec3<f32>, normal: vec3<f32>, active_ranks: i32) -> vec3<f32> {
+    let n = normalize(normal);
+    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.92);
+    let tangent = normalize(cross(up, n));
+    let bitangent = cross(n, tangent);
+
+    let dirs = array<vec3<f32>, 8>(
+        vec3<f32>(0.38, 0.00, 0.925),
+        vec3<f32>(-0.38, 0.00, 0.925),
+        vec3<f32>(0.00, 0.38, 0.925),
+        vec3<f32>(0.00, -0.38, 0.925),
+        vec3<f32>(0.62, 0.62, 0.48),
+        vec3<f32>(-0.62, 0.62, 0.48),
+        vec3<f32>(-0.62, -0.62, 0.48),
+        vec3<f32>(0.62, -0.62, 0.48),
+    );
+
+    let origin = world_pos + n * 0.06;
+    var acc = vec3<f32>(0.0);
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let d = dirs[i];
+        let rd = normalize(tangent * d.x + bitangent * d.y + n * d.z);
+        acc = acc + eval_gi_ray(origin, rd, active_ranks);
+    }
+    return acc * 0.125;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_reference(@builtin(global_invocation_id) gid: vec3<u32>) {
     let width = frame.flags.z;
@@ -149,6 +326,8 @@ fn cs_reference(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uvw = clamp((world_pos - bmin) / (bmax - bmin), vec3<f32>(0.0), vec3<f32>(1.0));
     let pos_norm = uvw * 2.0 - vec3<f32>(1.0);
 
-    let irr = eval_teacher_mlp(pos_norm, normal, view_dir, cache_header.env_light_dir.xyz);
+    let neural = eval_teacher_mlp(pos_norm, normal, view_dir, cache_header.env_light_dir.xyz);
+    let geometric = eval_colonnade_gi(world_pos, normal, BAKE_ACTIVE_RANKS);
+    let irr = max(neural * 0.42 + geometric * 0.78, vec3<f32>(0.0));
     textureStore(out_irradiance, coord, vec4<f32>(irr, 1.0));
 }

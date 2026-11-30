@@ -85,8 +85,23 @@ impl CascadeLevelSpec {
             * self.angular_res as usize
     }
 
+    /// Byte size in GPU Rgba16Float (FP16, 8 bytes per texel) 3D texture memory.
+    pub fn fp16_byte_size(&self) -> usize {
+        self.entry_count() * 8
+    }
+
+    /// Byte size in FP32 vec4 storage buffer (16 bytes per entry).
     pub fn byte_size(&self) -> usize {
         self.entry_count() * std::mem::size_of::<[f32; 4]>()
+    }
+
+    /// Packed 3D texture dimensions: (nx * ang, ny * ang, nz).
+    pub fn tex3d_extent(&self) -> (u32, u32, u32) {
+        (
+            self.spatial_dims[0] * self.angular_res,
+            self.spatial_dims[1] * self.angular_res,
+            self.spatial_dims[2],
+        )
     }
 }
 
@@ -105,16 +120,16 @@ impl Default for CacheConfig {
     fn default() -> Self {
         let light = Vec3::new(0.35, 0.85, 0.40).normalize();
         Self {
-            version: 1,
-            seed: 0x4E41_5243_5243_0001,
+            version: 2,
+            seed: 0x4E41_5243_5243_0002,
             texture_size: 512,
             bounds: WorldBounds::default(),
             env_light_dir: light.to_array(),
-            // 3-level Radiance Cascades:
-            // C0: high spatial (28x14x28), coarse angular (4x4) -> 175,616 entries (2.68 MiB)
-            // C1: mid spatial  (14x7x14),  mid angular    (8x8) ->  87,808 entries (1.34 MiB)
-            // C2: coarse spatial (7x4x7),  fine angular (16x16) ->  50,176 entries (0.77 MiB)
-            // Total Cascades: 313,600 entries (5.02 MB / 4.79 MiB)
+            // 3-level Radiance Cascades (stored on GPU as hardware-filtered Rgba16Float 3D textures):
+            // C0: high spatial (28x14x28), coarse angular (4x4) -> 175,616 texels (1.34 MiB FP16)
+            // C1: mid spatial  (14x7x14),  mid angular    (8x8) ->  87,808 texels (0.67 MiB FP16)
+            // C2: coarse spatial (7x4x7),  fine angular (16x16) ->  50,176 texels (0.38 MiB FP16)
+            // Total Cascades: 313,600 texels (2.39 MiB FP16)
             cascades: [
                 CascadeLevelSpec {
                     spatial_dims: [28, 14, 28],
@@ -130,7 +145,7 @@ impl Default for CacheConfig {
                 },
             ],
             // Uniform 5D grid baseline:
-            // 16x8x16 spatial x 16x16 angular -> 524,288 entries (8.39 MB / 8.00 MiB)
+            // 16x8x16 spatial x 16x16 angular -> 524,288 texels (4.00 MiB FP16)
             uniform_grid: CascadeLevelSpec {
                 spatial_dims: [16, 8, 16],
                 angular_res: 16,
@@ -169,11 +184,11 @@ impl CacheConfig {
     }
 
     pub fn cascades_bytes(&self) -> usize {
-        self.cascades.iter().map(|c| c.byte_size()).sum()
+        self.cascades.iter().map(|c| c.fp16_byte_size()).sum()
     }
 
     pub fn uniform_bytes(&self) -> usize {
-        self.uniform_grid.byte_size()
+        self.uniform_grid.fp16_byte_size()
     }
 
     pub fn textures_bytes(&self) -> usize {

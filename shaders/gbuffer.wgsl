@@ -4,6 +4,7 @@ struct FrameUniforms {
     light_pos_intensity: vec4<f32>,
     light_color_exposure: vec4<f32>,
     flags: vec4<u32>,
+    flags2: vec4<u32>,
     params: vec4<f32>,
 };
 

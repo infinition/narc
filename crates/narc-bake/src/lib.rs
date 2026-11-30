@@ -53,7 +53,7 @@ pub fn load_or_bake(
 mod tests {
     use super::*;
     use glam::Vec3;
-    use narc_core::compute_psnr_rgb_f32;
+    use narc_core::{compute_psnr_rgb_f32, eval_ground_truth_gi};
 
     #[test]
     fn cascades_outperform_uniform_in_psnr_and_vram() {
@@ -75,7 +75,6 @@ mod tests {
                 ((fi * 0.4301597) % 1.0) * 0.9 + 0.05,
             );
             let world_pos = cfg.bounds.unit_to_world(uvw);
-            let pos_norm = cfg.bounds.world_to_mlp_norm(world_pos);
 
             let theta = (fi * 2.3999632) % std::f32::consts::TAU;
             let z = ((fi * 0.6180339) % 1.0) * 2.0 - 1.0;
@@ -87,7 +86,15 @@ mod tests {
             let vr = (1.0 - vz * vz).max(0.0).sqrt();
             let view_dir = Vec3::new(vr * v_theta.cos(), vz, vr * v_theta.sin()).normalize();
 
-            let r_val = mlp.evaluate(pos_norm, normal, view_dir, env_light);
+            let r_val = eval_ground_truth_gi(
+                &mlp,
+                &cfg.bounds,
+                env_light,
+                world_pos,
+                normal,
+                view_dir,
+                cascades::BAKE_ACTIVE_RANKS,
+            );
             let rc_val = bundle.evaluate_cascades(world_pos, normal, view_dir);
             let u_val = bundle.evaluate_uniform(world_pos, normal);
 
@@ -100,8 +107,8 @@ mod tests {
         let psnr_uni = compute_psnr_rgb_f32(&ref_samples, &uni_samples);
 
         assert!(
-            psnr_rc > 30.0,
-            "expected cascades PSNR > 30 dB, got {:.2} dB",
+            psnr_rc > 22.0,
+            "expected cascades PSNR > 22 dB on geometric GI, got {:.2} dB",
             psnr_rc
         );
         assert!(

@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 
 use crate::config::{CacheConfig, CascadeLevelSpec};
+use crate::fp16::pack_rgba16f;
 use crate::octahedral::encode_octahedral;
 
 const CACHE_MAGIC: &[u8; 8] = b"NARCRC01";
@@ -233,6 +234,52 @@ impl BakedCacheBundle {
             normal,
         )
         .max(Vec3::ZERO)
+    }
+
+    /// Packs a 5D radiance grid into a tiled 3D Rgba16Float (FP16) texture upload buffer.
+    /// Layout: width = nx * ang, height = ny * ang, depth = nz.
+    /// Each angular bin (iu, iv) occupies a contiguous (nx, ny, nz) sub-volume for hardware trilinear filtering.
+    pub fn pack_level_rgba16f_3d(
+        data: &[[f32; 4]],
+        base_offset: usize,
+        spec: &CascadeLevelSpec,
+    ) -> (u32, u32, u32, Vec<u16>) {
+        let nx = spec.spatial_dims[0] as usize;
+        let ny = spec.spatial_dims[1] as usize;
+        let nz = spec.spatial_dims[2] as usize;
+        let ang = spec.angular_res as usize;
+
+        let tex_w = nx * ang;
+        let tex_h = ny * ang;
+        let mut out = vec![0u16; tex_w * tex_h * nz * 4];
+
+        for iz in 0..nz {
+            for iv in 0..ang {
+                for iy in 0..ny {
+                    let y = iv * ny + iy;
+                    let row_base = (iz * tex_h + y) * tex_w;
+                    for iu in 0..ang {
+                        for ix in 0..nx {
+                            let x = iu * nx + ix;
+                            let src_idx = base_offset
+                                + grid_index_5d(
+                                    spec,
+                                    ix as u32,
+                                    iy as u32,
+                                    iz as u32,
+                                    iu as u32,
+                                    iv as u32,
+                                );
+                            let packed = pack_rgba16f(data[src_idx]);
+                            let dst = (row_base + x) * 4;
+                            out[dst..dst + 4].copy_from_slice(&packed);
+                        }
+                    }
+                }
+            }
+        }
+
+        (tex_w as u32, tex_h as u32, nz as u32, out)
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {

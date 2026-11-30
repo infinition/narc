@@ -72,6 +72,9 @@ impl InteractiveApp {
                 mode: RenderMode::NarcCascades,
                 pillar_count,
                 demodulate: true,
+                shadows_enabled: true,
+                split_screen: false,
+                split_x: 0.5,
                 exposure: 1.15,
                 heatmap_gain: 12.0,
                 light_speed: 0.9,
@@ -503,6 +506,26 @@ impl InteractiveApp {
                         trigger_remeasure = true;
                     }
 
+                    let prev_shadows = self.params.shadows_enabled;
+                    ui.checkbox(
+                        &mut self.params.shadows_enabled,
+                        self.i18n.t("hud.control.dynamic_shadows"),
+                    );
+                    if self.params.shadows_enabled != prev_shadows {
+                        trigger_remeasure = true;
+                    }
+
+                    ui.checkbox(
+                        &mut self.params.split_screen,
+                        self.i18n.t("hud.control.split_screen"),
+                    );
+                    if self.params.split_screen {
+                        ui.add(
+                            egui::Slider::new(&mut self.params.split_x, 0.05..=0.95)
+                                .text(self.i18n.t("hud.control.split_pos")),
+                        );
+                    }
+
                     ui.checkbox(
                         &mut self.params.camera.auto_orbit,
                         self.i18n.t("hud.control.auto_camera"),
@@ -618,10 +641,25 @@ impl ApplicationHandler for InteractiveApp {
                             self.pressed_keys.insert(code);
                             if !consumed_by_ui {
                                 match code {
-                                    KeyCode::Digit1 => self.params.mode = RenderMode::Reference,
-                                    KeyCode::Digit2 => self.params.mode = RenderMode::NarcCascades,
-                                    KeyCode::Digit3 => self.params.mode = RenderMode::NarcUniform,
-                                    KeyCode::Digit4 => self.params.mode = RenderMode::ErrorHeatmap,
+                                    KeyCode::Digit1 => {
+                                        self.params.split_screen = false;
+                                        self.params.mode = RenderMode::Reference;
+                                    }
+                                    KeyCode::Digit2 => {
+                                        self.params.split_screen = false;
+                                        self.params.mode = RenderMode::NarcCascades;
+                                    }
+                                    KeyCode::Digit3 => {
+                                        self.params.split_screen = false;
+                                        self.params.mode = RenderMode::NarcUniform;
+                                    }
+                                    KeyCode::Digit4 => {
+                                        self.params.split_screen = false;
+                                        self.params.mode = RenderMode::ErrorHeatmap;
+                                    }
+                                    KeyCode::Digit5 => {
+                                        self.params.split_screen = !self.params.split_screen;
+                                    }
                                     KeyCode::Space => {
                                         self.params.camera.auto_orbit =
                                             !self.params.camera.auto_orbit;

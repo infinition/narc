@@ -6,8 +6,8 @@ use std::sync::{
 use glam::{Mat4, Vec3};
 use narc_core::{
     compute_psnr_rgba8, generate_hall_mesh, generate_pillar_instances, generate_pillar_mesh,
-    BakedCacheBundle, CacheHeaderGpu, CameraState, DynamicLight, FrameUniformsGpu, InstanceRaw,
-    PassTimingsMs, RenderMode, TeacherMlp, Vertex, MAX_PILLARS,
+    BakedCacheBundle, CacheHeaderGpu, CameraState, CascadeLevelSpec, DynamicLight,
+    FrameUniformsGpu, InstanceRaw, PassTimingsMs, RenderMode, TeacherMlp, Vertex, MAX_PILLARS,
 };
 use wgpu::util::DeviceExt;
 
@@ -19,6 +19,9 @@ pub struct RenderParams {
     pub mode: RenderMode,
     pub pillar_count: u32,
     pub demodulate: bool,
+    pub shadows_enabled: bool,
+    pub split_screen: bool,
+    pub split_x: f32,
     pub exposure: f32,
     pub heatmap_gain: f32,
     pub light_speed: f32,
@@ -35,8 +38,8 @@ pub struct ReferenceBaselineMeasurement {
     pub psnr_uniform_db: f64,
 }
 
-/// Core NARC-RC wgpu rendering engine.
-/// All baked UV textures, instance transforms, MLP weights, Radiance Cascades, and Uniform Grid
+/// Core NARC-RC wgpu rendering engine (v2: Hardware FP16 3D Textures + Raytraced GI + Dynamic Shadows).
+/// All baked UV textures, instance transforms, MLP weights, and FP16 3D Radiance Cascades textures
 /// are uploaded to GPU memory ONCE during initialization. Zero cache uploads occur per frame.
 pub struct NarcRenderer {
     width: u32,
@@ -58,8 +61,17 @@ pub struct NarcRenderer {
     frame_uniform_buf: wgpu::Buffer,
     cache_header_buf: wgpu::Buffer,
     mlp_weights_buf: wgpu::Buffer,
-    cascades_buf: wgpu::Buffer,
-    uniform_grid_buf: wgpu::Buffer,
+
+    // Hardware-filtered Rgba16Float 3D textures for the 3 Radiance Cascades + Uniform baseline (uploaded ONCE)
+    _cascade0_tex: wgpu::Texture,
+    _cascade1_tex: wgpu::Texture,
+    _cascade2_tex: wgpu::Texture,
+    _uniform_tex: wgpu::Texture,
+    cascade0_view: wgpu::TextureView,
+    cascade1_view: wgpu::TextureView,
+    cascade2_view: wgpu::TextureView,
+    uniform_view: wgpu::TextureView,
+    cache_sampler: wgpu::Sampler,
 
     // Baked UV material textures (uploaded ONCE)
     _albedo_tex: wgpu::Texture,
@@ -140,7 +152,7 @@ impl NarcRenderer {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
-        // 2. Frame uniform buffer (small 144-byte per-frame camera/light params)
+        // 2. Frame uniform buffer (160-byte per-frame camera/light params)
         let frame_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame_uniforms"),
             size: std::mem::size_of::<FrameUniformsGpu>() as u64,
@@ -148,7 +160,7 @@ impl NarcRenderer {
             mapped_at_creation: false,
         });
 
-        // 3. GPU-resident caches uploaded ONCE (no COPY_DST usage -> structurally impossible to re-upload per frame)
+        // 3. GPU-resident metadata & Teacher MLP weights uploaded ONCE
         let cache_header = CacheHeaderGpu::from_config(&bundle.config);
         let cache_header_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("cache_header"),
@@ -163,19 +175,57 @@ impl NarcRenderer {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let cascades_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("radiance_cascades_ssbo"),
-            contents: bytemuck::cast_slice(&bundle.cascades_data),
-            usage: wgpu::BufferUsages::STORAGE,
+        // 4. Hardware FP16 3D Textures for Radiance Cascades (levels 0..2) & Uniform Baseline (uploaded ONCE)
+        let cascade0_tex = upload_fp16_3d_cache(
+            device,
+            queue,
+            "cascade0_fp16_3d",
+            &bundle.cascades_data,
+            bundle.cascades_offset(0),
+            &bundle.config.cascades[0],
+        );
+        let cascade1_tex = upload_fp16_3d_cache(
+            device,
+            queue,
+            "cascade1_fp16_3d",
+            &bundle.cascades_data,
+            bundle.cascades_offset(1),
+            &bundle.config.cascades[1],
+        );
+        let cascade2_tex = upload_fp16_3d_cache(
+            device,
+            queue,
+            "cascade2_fp16_3d",
+            &bundle.cascades_data,
+            bundle.cascades_offset(2),
+            &bundle.config.cascades[2],
+        );
+        let uniform_tex = upload_fp16_3d_cache(
+            device,
+            queue,
+            "uniform_fp16_3d",
+            &bundle.uniform_data,
+            0,
+            &bundle.config.uniform_grid,
+        );
+
+        let cascade0_view = cascade0_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let cascade1_view = cascade1_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let cascade2_view = cascade2_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let uniform_view = uniform_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let cache_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("cache_trilinear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
         });
 
-        let uniform_grid_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("uniform_grid_ssbo"),
-            contents: bytemuck::cast_slice(&bundle.uniform_data),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        // 4. Shared baked UV textures uploaded ONCE
+        // 5. Shared baked UV textures uploaded ONCE
         let tex_size = bundle.textures.size;
         let albedo_tex = upload_rgba8_texture(
             device,
@@ -212,7 +262,7 @@ impl NarcRenderer {
             ..Default::default()
         });
 
-        // 5. Shaders
+        // 6. Shaders
         let gbuffer_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gbuffer_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../../shaders/gbuffer.wgsl").into()),
@@ -236,7 +286,7 @@ impl NarcRenderer {
             ),
         });
 
-        // 6. G-Buffer Pipeline
+        // 7. G-Buffer Pipeline
         let gbuffer_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gbuffer_bgl"),
             entries: &[
@@ -244,12 +294,7 @@ impl NarcRenderer {
                 tex2d_entry(1, wgpu::ShaderStages::FRAGMENT, true),
                 tex2d_entry(2, wgpu::ShaderStages::FRAGMENT, true),
                 tex2d_entry(3, wgpu::ShaderStages::FRAGMENT, true),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                sampler_entry(4, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 
@@ -400,7 +445,7 @@ impl NarcRenderer {
             cache: None,
         });
 
-        // 7. Reference MLP Compute Pipeline
+        // 8. Reference MLP + Raytraced GI Compute Pipeline
         let ref_mlp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ref_mlp_bgl"),
             entries: &[
@@ -426,17 +471,20 @@ impl NarcRenderer {
             cache: None,
         });
 
-        // 8. NARC Cascades & Uniform Compute Pipelines
+        // 9. Hardware FP16 3D-Texture NARC Cascades & Uniform Compute Pipelines
         let narc_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("narc_bgl"),
+            label: Some("narc_fp16_3d_bgl"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::COMPUTE),
                 uniform_entry(1, wgpu::ShaderStages::COMPUTE),
-                storage_ro_entry(2, wgpu::ShaderStages::COMPUTE),
-                storage_ro_entry(3, wgpu::ShaderStages::COMPUTE),
-                tex2d_entry(4, wgpu::ShaderStages::COMPUTE, false),
-                tex2d_entry(5, wgpu::ShaderStages::COMPUTE, false),
-                storage_tex_wo_entry(6, wgpu::TextureFormat::Rgba16Float),
+                tex3d_entry(2, wgpu::ShaderStages::COMPUTE),
+                tex3d_entry(3, wgpu::ShaderStages::COMPUTE),
+                tex3d_entry(4, wgpu::ShaderStages::COMPUTE),
+                tex3d_entry(5, wgpu::ShaderStages::COMPUTE),
+                sampler_entry(6, wgpu::ShaderStages::COMPUTE),
+                tex2d_entry(7, wgpu::ShaderStages::COMPUTE, false),
+                tex2d_entry(8, wgpu::ShaderStages::COMPUTE, false),
+                storage_tex_wo_entry(9, wgpu::TextureFormat::Rgba16Float),
             ],
         });
         let narc_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -461,7 +509,7 @@ impl NarcRenderer {
             cache: None,
         });
 
-        // 9. Composite Render Pipeline
+        // 10. Composite Render Pipeline
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite_bgl"),
             entries: &[
@@ -515,8 +563,11 @@ impl NarcRenderer {
                 &frame_uniform_buf,
                 &cache_header_buf,
                 &mlp_weights_buf,
-                &cascades_buf,
-                &uniform_grid_buf,
+                &cascade0_view,
+                &cascade1_view,
+                &cascade2_view,
+                &uniform_view,
+                &cache_sampler,
                 &ref_mlp_bgl,
                 &narc_bgl,
                 &composite_bgl,
@@ -541,8 +592,15 @@ impl NarcRenderer {
             frame_uniform_buf,
             cache_header_buf,
             mlp_weights_buf,
-            cascades_buf,
-            uniform_grid_buf,
+            _cascade0_tex: cascade0_tex,
+            _cascade1_tex: cascade1_tex,
+            _cascade2_tex: cascade2_tex,
+            _uniform_tex: uniform_tex,
+            cascade0_view,
+            cascade1_view,
+            cascade2_view,
+            uniform_view,
+            cache_sampler,
             _albedo_tex: albedo_tex,
             _normal_tex: normal_tex,
             _roughness_tex: roughness_tex,
@@ -585,8 +643,11 @@ impl NarcRenderer {
             &self.frame_uniform_buf,
             &self.cache_header_buf,
             &self.mlp_weights_buf,
-            &self.cascades_buf,
-            &self.uniform_grid_buf,
+            &self.cascade0_view,
+            &self.cascade1_view,
+            &self.cascade2_view,
+            &self.uniform_view,
+            &self.cache_sampler,
             &self.ref_mlp_bgl,
             &self.narc_bgl,
             &self.composite_bgl,
@@ -635,13 +696,18 @@ impl NarcRenderer {
                 self.width,
                 self.height,
             ],
-            params: [params.heatmap_gain, params.time_seconds, 0.0, 0.0],
+            flags2: [
+                params.pillar_count.clamp(1, MAX_PILLARS),
+                u32::from(params.shadows_enabled),
+                u32::from(params.split_screen),
+                0,
+            ],
+            params: [params.heatmap_gain, params.time_seconds, params.split_x, 0.0],
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&ubo));
     }
 
     /// Encodes G-Buffer -> Radiance Compute -> Composite into the provided CommandEncoder.
-    /// Returns the profiler ring slot index if GPU timestamps were resolved.
     pub fn encode_frame(
         &self,
         queue: &wgpu::Queue,
@@ -700,76 +766,77 @@ impl NarcRenderer {
             rpass.set_pipeline(&self.gbuffer_pipeline);
             rpass.set_bind_group(0, &self.gbuffer_bg, &[]);
 
-            // Draw enclosing hall (1 draw call)
             rpass.set_vertex_buffer(0, self.hall_vb.slice(..));
             rpass.set_vertex_buffer(1, self.hall_instance_buf.slice(..));
             rpass.set_index_buffer(self.hall_ib.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..self.hall_index_count, 0, 0..1);
 
-            // Draw all instanced pillars (1 instanced draw call for 256..1024 pillars)
             rpass.set_vertex_buffer(0, self.pillar_vb.slice(..));
             rpass.set_vertex_buffer(1, self.pillar_instance_buf.slice(..));
             rpass.set_index_buffer(self.pillar_ib.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..self.pillar_index_count, 0, 0..pillar_count);
         }
 
-        // Pass 2: Indirect Radiance Compute (Reference MLP, NARC-RC Cascades, Uniform, or Both)
+        // Pass 2: Indirect Radiance Compute
         let wg_x = self.width.div_ceil(8);
         let wg_y = self.height.div_ceil(8);
         let mut has_second_radiance = false;
 
-        match params.mode {
-            RenderMode::Reference => {
+        let need_both = params.split_screen || params.mode == RenderMode::ErrorHeatmap;
+        if need_both {
+            has_second_radiance = true;
+            {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("reference_mlp_pass"),
+                    label: Some("dual_reference_mlp_pass"),
                     timestamp_writes: profiler.compute_pass_timestamps(2, 3),
                 });
                 cpass.set_pipeline(&self.ref_mlp_pipeline);
-                cpass.set_bind_group(0, &self.ref_mlp_bg_to_active, &[]);
+                cpass.set_bind_group(0, &self.ref_mlp_bg_to_ref, &[]);
                 cpass.dispatch_workgroups(wg_x, wg_y, 1);
             }
-            RenderMode::NarcCascades => {
+            {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("narc_cascades_pass"),
-                    timestamp_writes: profiler.compute_pass_timestamps(2, 3),
+                    label: Some("dual_narc_cascades_pass"),
+                    timestamp_writes: profiler.compute_pass_timestamps(4, 5),
                 });
                 cpass.set_pipeline(&self.cascades_pipeline);
                 cpass.set_bind_group(0, &self.narc_bg, &[]);
                 cpass.dispatch_workgroups(wg_x, wg_y, 1);
             }
-            RenderMode::NarcUniform => {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("narc_uniform_pass"),
-                    timestamp_writes: profiler.compute_pass_timestamps(2, 3),
-                });
-                cpass.set_pipeline(&self.uniform_pipeline);
-                cpass.set_bind_group(0, &self.narc_bg, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            RenderMode::ErrorHeatmap => {
-                has_second_radiance = true;
-                {
+        } else {
+            match params.mode {
+                RenderMode::Reference => {
                     let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("heatmap_reference_mlp_pass"),
+                        label: Some("reference_mlp_pass"),
                         timestamp_writes: profiler.compute_pass_timestamps(2, 3),
                     });
                     cpass.set_pipeline(&self.ref_mlp_pipeline);
-                    cpass.set_bind_group(0, &self.ref_mlp_bg_to_ref, &[]);
+                    cpass.set_bind_group(0, &self.ref_mlp_bg_to_active, &[]);
                     cpass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
-                {
+                RenderMode::NarcCascades => {
                     let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("heatmap_narc_cascades_pass"),
-                        timestamp_writes: profiler.compute_pass_timestamps(4, 5),
+                        label: Some("narc_cascades_pass"),
+                        timestamp_writes: profiler.compute_pass_timestamps(2, 3),
                     });
                     cpass.set_pipeline(&self.cascades_pipeline);
                     cpass.set_bind_group(0, &self.narc_bg, &[]);
                     cpass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
+                RenderMode::NarcUniform => {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("narc_uniform_pass"),
+                        timestamp_writes: profiler.compute_pass_timestamps(2, 3),
+                    });
+                    cpass.set_pipeline(&self.uniform_pipeline);
+                    cpass.set_bind_group(0, &self.narc_bg, &[]);
+                    cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+                RenderMode::ErrorHeatmap => unreachable!(),
             }
         }
 
-        // Pass 3: Demodulated Composite + Dynamic Residual Light + Tonemapping
+        // Pass 3: Demodulated Composite + Dynamic Soft Shadows + Tonemapping
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite_pass"),
@@ -878,14 +945,17 @@ impl NarcRenderer {
     ) -> ReferenceBaselineMeasurement {
         let mut p_ref = base_params.clone();
         p_ref.mode = RenderMode::Reference;
+        p_ref.split_screen = false;
         let (t_ref, img_ref) = self.render_offscreen_sync(device, queue, &p_ref, profiler, true);
 
         let mut p_rc = base_params.clone();
         p_rc.mode = RenderMode::NarcCascades;
+        p_rc.split_screen = false;
         let (t_rc, img_rc) = self.render_offscreen_sync(device, queue, &p_rc, profiler, true);
 
         let mut p_uni = base_params.clone();
         p_uni.mode = RenderMode::NarcUniform;
+        p_uni.split_screen = false;
         let (t_uni, img_uni) = self.render_offscreen_sync(device, queue, &p_uni, profiler, true);
 
         let ref_bytes = img_ref.unwrap_or_default();
@@ -911,6 +981,48 @@ impl NarcRenderer {
             psnr_uniform_db,
         }
     }
+}
+
+fn upload_fp16_3d_cache(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    data: &[[f32; 4]],
+    base_offset: usize,
+    spec: &CascadeLevelSpec,
+) -> wgpu::Texture {
+    let (w, h, d, fp16_words) = BakedCacheBundle::pack_level_rgba16f_3d(data, base_offset, spec);
+    let extent = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: d,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::ImageCopyTexture {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&fp16_words),
+        wgpu::ImageDataLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 8),
+            rows_per_image: Some(h),
+        },
+        extent,
+    );
+    tex
 }
 
 fn upload_rgba8_texture(
@@ -992,8 +1104,11 @@ fn build_target_bind_groups(
     frame_uniform_buf: &wgpu::Buffer,
     cache_header_buf: &wgpu::Buffer,
     mlp_weights_buf: &wgpu::Buffer,
-    cascades_buf: &wgpu::Buffer,
-    uniform_grid_buf: &wgpu::Buffer,
+    cascade0_view: &wgpu::TextureView,
+    cascade1_view: &wgpu::TextureView,
+    cascade2_view: &wgpu::TextureView,
+    uniform_view: &wgpu::TextureView,
+    cache_sampler: &wgpu::Sampler,
     ref_mlp_bgl: &wgpu::BindGroupLayout,
     narc_bgl: &wgpu::BindGroupLayout,
     composite_bgl: &wgpu::BindGroupLayout,
@@ -1062,7 +1177,7 @@ fn build_target_bind_groups(
     });
 
     let narc_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("narc_bg"),
+        label: Some("narc_fp16_3d_bg"),
         layout: narc_bgl,
         entries: &[
             wgpu::BindGroupEntry {
@@ -1075,22 +1190,34 @@ fn build_target_bind_groups(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: cascades_buf.as_entire_binding(),
+                resource: wgpu::BindingResource::TextureView(cascade0_view),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: uniform_grid_buf.as_entire_binding(),
+                resource: wgpu::BindingResource::TextureView(cascade1_view),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: wgpu::BindingResource::TextureView(&targets.pos_rough_view),
+                resource: wgpu::BindingResource::TextureView(cascade2_view),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
-                resource: wgpu::BindingResource::TextureView(&targets.normal_mask_view),
+                resource: wgpu::BindingResource::TextureView(uniform_view),
             },
             wgpu::BindGroupEntry {
                 binding: 6,
+                resource: wgpu::BindingResource::Sampler(cache_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&targets.pos_rough_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&targets.normal_mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
                 resource: wgpu::BindingResource::TextureView(&targets.active_irr_view),
             },
         ],
@@ -1169,6 +1296,28 @@ fn tex2d_entry(
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
+        count: None,
+    }
+}
+
+fn tex3d_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
 }

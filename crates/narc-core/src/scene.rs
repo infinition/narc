@@ -2,6 +2,11 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
+use crate::raytrace::{
+    PILLAR_FIRST_X, PILLAR_RANKS_PER_SIDE, PILLAR_ROWS, PILLAR_START_Z, PILLAR_STEP_X,
+    PILLAR_STEP_Z,
+};
+
 pub const MIN_PILLARS: u32 = 256;
 pub const DEFAULT_PILLARS: u32 = 512;
 pub const MAX_PILLARS: u32 = 1024;
@@ -325,83 +330,48 @@ pub fn generate_hall_mesh() -> MeshData {
     MeshData { vertices, indices }
 }
 
-/// Generates up to MAX_PILLARS (1024) instanced pillar transforms arranged in a grand colonnade.
-/// Ordered from the inner nave colonnade outward so any count in [256, 1024] looks balanced.
+/// Generates up to MAX_PILLARS (1024) instanced pillar transforms arranged in an exact regular lattice.
+/// Ordered strictly by rank outward from the central nave (64 pillars per rank) so analytical
+/// GI occlusion and real-time dynamic shadows match every active pillar 1:1.
 pub fn generate_pillar_instances(count: u32) -> Vec<InstanceRaw> {
     let clamped = count.clamp(1, MAX_PILLARS) as usize;
-    let cols = 32usize;
-    let rows = 32usize;
+    let mut instances = Vec::with_capacity(clamped);
 
-    struct Candidate {
-        sort_key: f32,
-        x: f32,
-        z: f32,
-        rot_y: f32,
-        scale_xz: f32,
-        tint: Vec3,
-        uv_offset: f32,
-    }
+    'outer: for rank in 0..PILLAR_RANKS_PER_SIDE {
+        for r in 0..PILLAR_ROWS {
+            let z = PILLAR_START_Z + (r as f32 + 0.5) * PILLAR_STEP_Z;
+            for side_idx in 0..2 {
+                if instances.len() >= clamped {
+                    break 'outer;
+                }
+                let side = if side_idx == 0 { -1.0_f32 } else { 1.0_f32 };
+                let x = side * (PILLAR_FIRST_X + rank as f32 * PILLAR_STEP_X);
 
-    let mut candidates = Vec::with_capacity(cols * rows);
-    for r in 0..rows {
-        let vz = (r as f32 + 0.5) / rows as f32;
-        let z = -27.2 + vz * 54.4;
-        for c in 0..cols {
-            let side = if c < cols / 2 { -1.0_f32 } else { 1.0_f32 };
-            let rank = if c < cols / 2 {
-                (cols / 2 - 1 - c) as f32
-            } else {
-                (c - cols / 2) as f32
-            };
-            // Nave starts at |x| = 3.2, successive ranks step outward by 1.62 units
-            let x = side * (3.2 + rank * 1.62);
+                let h = ((r as usize * 73856093)
+                    ^ (rank as usize * 19349663)
+                    ^ (side_idx * 83492791)
+                    ^ 0x5A17) as u32;
+                let hf1 = (h & 0xFF) as f32 / 255.0;
+                let hf2 = ((h >> 8) & 0xFF) as f32 / 255.0;
+                let hf3 = ((h >> 16) & 0xFF) as f32 / 255.0;
 
-            // Deterministic subtle hash per pillar for rotation, slight marble hue variation, UV offset
-            let h = ((r * 73856093) ^ (c * 19349663) ^ 0x5A17) as u32;
-            let hf1 = (h & 0xFF) as f32 / 255.0;
-            let hf2 = ((h >> 8) & 0xFF) as f32 / 255.0;
-            let hf3 = ((h >> 16) & 0xFF) as f32 / 255.0;
+                let rot_y = hf1 * TAU;
+                let scale_xz = if rank == 0 { 1.04 } else { 0.96 + 0.08 * hf2 };
+                let tint = Vec3::new(
+                    0.93 + 0.12 * hf1,
+                    0.91 + 0.12 * hf2,
+                    0.88 + 0.12 * hf3,
+                );
 
-            let rot_y = hf1 * TAU;
-            let scale_xz = if rank < 0.5 { 1.08 } else { 0.90 + 0.14 * hf2 };
-            let tint = Vec3::new(
-                0.93 + 0.12 * hf1,
-                0.91 + 0.12 * hf2,
-                0.88 + 0.12 * hf3,
-            );
-
-            // Sort primarily by rank (nave columns first), interleaved along Z so partial counts fill the full hall length
-            let z_interleave = ((r % 4) as f32) * 0.15 + (z.abs() / 30.0) * 0.05;
-            let sort_key = rank * 1.0 + z_interleave;
-
-            candidates.push(Candidate {
-                sort_key,
-                x,
-                z,
-                rot_y,
-                scale_xz,
-                tint,
-                uv_offset: hf3,
-            });
+                let model = Mat4::from_translation(Vec3::new(x, 0.0, z))
+                    * Mat4::from_rotation_y(rot_y)
+                    * Mat4::from_scale(Vec3::new(scale_xz, 1.0, scale_xz));
+                instances.push(InstanceRaw::from_transform(model, tint, hf3));
+            }
         }
     }
 
-    candidates.sort_by(|a, b| {
-        a.sort_key
-            .partial_cmp(&b.sort_key)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    candidates
-        .into_iter()
-        .take(clamped)
-        .map(|p| {
-            let model = Mat4::from_translation(Vec3::new(p.x, 0.0, p.z))
-                * Mat4::from_rotation_y(p.rot_y)
-                * Mat4::from_scale(Vec3::new(p.scale_xz, 1.0, p.scale_xz));
-            InstanceRaw::from_transform(model, p.tint, p.uv_offset)
-        })
-        .collect()
+    instances
 }
 
 #[derive(Debug, Clone)]
@@ -522,7 +492,9 @@ pub struct FrameUniformsGpu {
     pub light_color_exposure: [f32; 4],
     /// [render_mode, demodulate_flag, width, height]
     pub flags: [u32; 4],
-    /// [heatmap_gain, time_seconds, pad0, pad1]
+    /// [pillar_count, shadows_enabled, split_enabled, 0]
+    pub flags2: [u32; 4],
+    /// [heatmap_gain, time_seconds, split_x, 0.0]
     pub params: [f32; 4],
 }
 

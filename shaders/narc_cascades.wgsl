@@ -4,6 +4,7 @@ struct FrameUniforms {
     light_pos_intensity: vec4<f32>,
     light_color_exposure: vec4<f32>,
     flags: vec4<u32>,
+    flags2: vec4<u32>,
     params: vec4<f32>,
 };
 
@@ -22,11 +23,14 @@ struct CacheHeader {
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<uniform> cache_header: CacheHeader;
-@group(0) @binding(2) var<storage, read> cascades_buf: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> uniform_buf: array<vec4<f32>>;
-@group(0) @binding(4) var gb_pos_rough: texture_2d<f32>;
-@group(0) @binding(5) var gb_normal_mask: texture_2d<f32>;
-@group(0) @binding(6) var out_irradiance: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var cascade0_tex: texture_3d<f32>;
+@group(0) @binding(3) var cascade1_tex: texture_3d<f32>;
+@group(0) @binding(4) var cascade2_tex: texture_3d<f32>;
+@group(0) @binding(5) var uniform_tex: texture_3d<f32>;
+@group(0) @binding(6) var cache_sampler: sampler;
+@group(0) @binding(7) var gb_pos_rough: texture_2d<f32>;
+@group(0) @binding(8) var gb_normal_mask: texture_2d<f32>;
+@group(0) @binding(9) var out_irradiance: texture_storage_2d<rgba16float, write>;
 
 fn sign_not_zero(v: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(
@@ -49,134 +53,46 @@ fn oct_encode(dir: vec3<f32>) -> vec2<f32> {
     return clamp(p * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
-fn grid_index_5d(dims: vec4<u32>, ix: u32, iy: u32, iz: u32, iu: u32, iv: u32) -> u32 {
-    let nx = dims.x;
-    let ny = dims.y;
+/// Hardware-accelerated 5D lookup: 4 trilinear TMU fetches on tiled Rgba16Float 3D texture.
+/// Half-texel clamping inside each angular tile guarantees zero cross-tile bleed.
+fn sample_grid_3d_hw(
+    tex: texture_3d<f32>,
+    dims: vec4<u32>,
+    uvw: vec3<f32>,
+    oct: vec2<f32>,
+) -> vec3<f32> {
+    let nx = f32(dims.x);
+    let ny = f32(dims.y);
+    let nz = f32(dims.z);
     let ang = dims.w;
-    let spatial_idx = (iz * ny + iy) * nx + ix;
-    let angular_idx = iv * ang + iu;
-    return spatial_idx * (ang * ang) + angular_idx;
-}
+    let ang_f = f32(ang);
 
-fn sample_cascade_ang(level: GridLevel, ix: u32, iy: u32, iz: u32, u0: u32, u1: u32, v0: u32, v1: u32, tu: f32, tv: f32) -> vec3<f32> {
-    let base = level.grid_info.x;
-    let d = level.dims;
-    let c00 = cascades_buf[base + grid_index_5d(d, ix, iy, iz, u0, v0)].xyz;
-    let c10 = cascades_buf[base + grid_index_5d(d, ix, iy, iz, u1, v0)].xyz;
-    let c01 = cascades_buf[base + grid_index_5d(d, ix, iy, iz, u0, v1)].xyz;
-    let c11 = cascades_buf[base + grid_index_5d(d, ix, iy, iz, u1, v1)].xyz;
-    let c0 = mix(c00, c10, tu);
-    let c1 = mix(c01, c11, tu);
-    return mix(c0, c1, tv);
-}
-
-fn sample_cascade_5d(level: GridLevel, uvw: vec3<f32>, oct: vec2<f32>) -> vec3<f32> {
-    let nx = level.dims.x;
-    let ny = level.dims.y;
-    let nz = level.dims.z;
-    let ang = level.dims.w;
-
-    let fx = clamp(uvw.x, 0.0, 1.0) * f32(nx - 1u);
-    let fy = clamp(uvw.y, 0.0, 1.0) * f32(ny - 1u);
-    let fz = clamp(uvw.z, 0.0, 1.0) * f32(nz - 1u);
-    let fu = clamp(oct.x, 0.0, 1.0) * f32(ang - 1u);
-    let fv = clamp(oct.y, 0.0, 1.0) * f32(ang - 1u);
-
-    let x0 = min(u32(floor(fx)), nx - 1u);
-    let y0 = min(u32(floor(fy)), ny - 1u);
-    let z0 = min(u32(floor(fz)), nz - 1u);
+    let fu = clamp(oct.x, 0.0, 1.0) * (ang_f - 1.0);
+    let fv = clamp(oct.y, 0.0, 1.0) * (ang_f - 1.0);
     let u0 = min(u32(floor(fu)), ang - 1u);
     let v0 = min(u32(floor(fv)), ang - 1u);
-
-    let x1 = min(x0 + 1u, nx - 1u);
-    let y1 = min(y0 + 1u, ny - 1u);
-    let z1 = min(z0 + 1u, nz - 1u);
     let u1 = min(u0 + 1u, ang - 1u);
     let v1 = min(v0 + 1u, ang - 1u);
-
-    let tx = fx - f32(x0);
-    let ty = fy - f32(y0);
-    let tz = fz - f32(z0);
     let tu = fu - f32(u0);
     let tv = fv - f32(v0);
 
-    let c000 = sample_cascade_ang(level, x0, y0, z0, u0, u1, v0, v1, tu, tv);
-    let c100 = sample_cascade_ang(level, x1, y0, z0, u0, u1, v0, v1, tu, tv);
-    let c010 = sample_cascade_ang(level, x0, y1, z0, u0, u1, v0, v1, tu, tv);
-    let c110 = sample_cascade_ang(level, x1, y1, z0, u0, u1, v0, v1, tu, tv);
-    let c001 = sample_cascade_ang(level, x0, y0, z1, u0, u1, v0, v1, tu, tv);
-    let c101 = sample_cascade_ang(level, x1, y0, z1, u0, u1, v0, v1, tu, tv);
-    let c011 = sample_cascade_ang(level, x0, y1, z1, u0, u1, v0, v1, tu, tv);
-    let c111 = sample_cascade_ang(level, x1, y1, z1, u0, u1, v0, v1, tu, tv);
+    let sx = 0.5 + clamp(uvw.x, 0.0, 1.0) * (nx - 1.0);
+    let sy = 0.5 + clamp(uvw.y, 0.0, 1.0) * (ny - 1.0);
+    let sz = (0.5 + clamp(uvw.z, 0.0, 1.0) * (nz - 1.0)) / nz;
+    let inv_w = 1.0 / (nx * ang_f);
+    let inv_h = 1.0 / (ny * ang_f);
 
-    let c00 = mix(c000, c100, tx);
-    let c10 = mix(c010, c110, tx);
-    let c01 = mix(c001, c101, tx);
-    let c11 = mix(c011, c111, tx);
+    let x_u0 = (f32(u0) * nx + sx) * inv_w;
+    let x_u1 = (f32(u1) * nx + sx) * inv_w;
+    let y_v0 = (f32(v0) * ny + sy) * inv_h;
+    let y_v1 = (f32(v1) * ny + sy) * inv_h;
 
-    let c0 = mix(c00, c10, ty);
-    let c1 = mix(c01, c11, ty);
-    return mix(c0, c1, tz);
-}
+    let c00 = textureSampleLevel(tex, cache_sampler, vec3<f32>(x_u0, y_v0, sz), 0.0).rgb;
+    let c10 = textureSampleLevel(tex, cache_sampler, vec3<f32>(x_u1, y_v0, sz), 0.0).rgb;
+    let c01 = textureSampleLevel(tex, cache_sampler, vec3<f32>(x_u0, y_v1, sz), 0.0).rgb;
+    let c11 = textureSampleLevel(tex, cache_sampler, vec3<f32>(x_u1, y_v1, sz), 0.0).rgb;
 
-fn sample_uniform_ang(level: GridLevel, ix: u32, iy: u32, iz: u32, u0: u32, u1: u32, v0: u32, v1: u32, tu: f32, tv: f32) -> vec3<f32> {
-    let d = level.dims;
-    let c00 = uniform_buf[grid_index_5d(d, ix, iy, iz, u0, v0)].xyz;
-    let c10 = uniform_buf[grid_index_5d(d, ix, iy, iz, u1, v0)].xyz;
-    let c01 = uniform_buf[grid_index_5d(d, ix, iy, iz, u0, v1)].xyz;
-    let c11 = uniform_buf[grid_index_5d(d, ix, iy, iz, u1, v1)].xyz;
-    let c0 = mix(c00, c10, tu);
-    let c1 = mix(c01, c11, tu);
-    return mix(c0, c1, tv);
-}
-
-fn sample_uniform_5d(level: GridLevel, uvw: vec3<f32>, oct: vec2<f32>) -> vec3<f32> {
-    let nx = level.dims.x;
-    let ny = level.dims.y;
-    let nz = level.dims.z;
-    let ang = level.dims.w;
-
-    let fx = clamp(uvw.x, 0.0, 1.0) * f32(nx - 1u);
-    let fy = clamp(uvw.y, 0.0, 1.0) * f32(ny - 1u);
-    let fz = clamp(uvw.z, 0.0, 1.0) * f32(nz - 1u);
-    let fu = clamp(oct.x, 0.0, 1.0) * f32(ang - 1u);
-    let fv = clamp(oct.y, 0.0, 1.0) * f32(ang - 1u);
-
-    let x0 = min(u32(floor(fx)), nx - 1u);
-    let y0 = min(u32(floor(fy)), ny - 1u);
-    let z0 = min(u32(floor(fz)), nz - 1u);
-    let u0 = min(u32(floor(fu)), ang - 1u);
-    let v0 = min(u32(floor(fv)), ang - 1u);
-
-    let x1 = min(x0 + 1u, nx - 1u);
-    let y1 = min(y0 + 1u, ny - 1u);
-    let z1 = min(z0 + 1u, nz - 1u);
-    let u1 = min(u0 + 1u, ang - 1u);
-    let v1 = min(v0 + 1u, ang - 1u);
-
-    let tx = fx - f32(x0);
-    let ty = fy - f32(y0);
-    let tz = fz - f32(z0);
-    let tu = fu - f32(u0);
-    let tv = fv - f32(v0);
-
-    let c000 = sample_uniform_ang(level, x0, y0, z0, u0, u1, v0, v1, tu, tv);
-    let c100 = sample_uniform_ang(level, x1, y0, z0, u0, u1, v0, v1, tu, tv);
-    let c010 = sample_uniform_ang(level, x0, y1, z0, u0, u1, v0, v1, tu, tv);
-    let c110 = sample_uniform_ang(level, x1, y1, z0, u0, u1, v0, v1, tu, tv);
-    let c001 = sample_uniform_ang(level, x0, y0, z1, u0, u1, v0, v1, tu, tv);
-    let c101 = sample_uniform_ang(level, x1, y0, z1, u0, u1, v0, v1, tu, tv);
-    let c011 = sample_uniform_ang(level, x0, y1, z1, u0, u1, v0, v1, tu, tv);
-    let c111 = sample_uniform_ang(level, x1, y1, z1, u0, u1, v0, v1, tu, tv);
-
-    let c00 = mix(c000, c100, tx);
-    let c10 = mix(c010, c110, tx);
-    let c01 = mix(c001, c101, tx);
-    let c11 = mix(c011, c111, tx);
-
-    let c0 = mix(c00, c10, ty);
-    let c1 = mix(c01, c11, ty);
-    return mix(c0, c1, tz);
+    return mix(mix(c00, c10, tu), mix(c01, c11, tu), tv);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -206,9 +122,9 @@ fn cs_cascades(@builtin(global_invocation_id) gid: vec3<u32>) {
     let oct_n = oct_encode(normal);
     let oct_v = oct_encode(view_dir);
 
-    let c0 = sample_cascade_5d(cache_header.cascades[0], uvw, oct_n);
-    let c1 = sample_cascade_5d(cache_header.cascades[1], uvw, oct_n);
-    let c2 = sample_cascade_5d(cache_header.cascades[2], uvw, oct_v);
+    let c0 = sample_grid_3d_hw(cascade0_tex, cache_header.cascades[0].dims, uvw, oct_n);
+    let c1 = sample_grid_3d_hw(cascade1_tex, cache_header.cascades[1].dims, uvw, oct_n);
+    let c2 = sample_grid_3d_hw(cascade2_tex, cache_header.cascades[2].dims, uvw, oct_v);
     let irr = max(c0 + c1 + c2, vec3<f32>(0.0));
 
     textureStore(out_irradiance, coord, vec4<f32>(irr, 1.0));
@@ -238,7 +154,7 @@ fn cs_uniform(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uvw = clamp((world_pos - bmin) / (bmax - bmin), vec3<f32>(0.0), vec3<f32>(1.0));
 
     let oct_n = oct_encode(normal);
-    let irr = max(sample_uniform_5d(cache_header.uniform_grid, uvw, oct_n), vec3<f32>(0.0));
+    let irr = max(sample_grid_3d_hw(uniform_tex, cache_header.uniform_grid.dims, uvw, oct_n), vec3<f32>(0.0));
 
     textureStore(out_irradiance, coord, vec4<f32>(irr, 1.0));
 }
