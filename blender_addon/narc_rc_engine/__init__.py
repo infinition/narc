@@ -190,12 +190,14 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._rgba_buf = None
+        self._float_buf = None
         self._buf_dims = (0, 0)
         self._frame_counter = 0
 
     def _ensure_rgba_buf(self, width: int, height: int):
         if self._rgba_buf is None or self._buf_dims != (width, height):
             self._rgba_buf = np.empty((height, width, 4), dtype=np.uint8)
+            self._float_buf = np.empty((height, width, 4), dtype=np.float32)
             self._buf_dims = (width, height)
         return self._rgba_buf
 
@@ -291,8 +293,9 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
         rgba8 = self._ensure_rgba_buf(rw, rh)
         eng.render_rgba8(rw, rh, cfg, rgba8)
 
-        # Blit directly into Blender 3D Viewport via gpu.types.GPUTexture
-        gpu_buf = gpu.types.Buffer("UBYTE", rw * rh * 4, rgba8.ravel())
+        # Blit directly into Blender 3D Viewport via gpu.types.GPUTexture (Blender 5.2 requires FLOAT buffer)
+        np.multiply(rgba8, np.float32(1.0 / 255.0), out=self._float_buf)
+        gpu_buf = gpu.types.Buffer("FLOAT", rw * rh * 4, self._float_buf.ravel())
         tex = gpu.types.GPUTexture((rw, rh), format="RGBA8", data=gpu_buf)
         gpu.state.blend_set("NONE")
         draw_texture_2d(tex, (0.0, 0.0), float(region.width), float(region.height))
