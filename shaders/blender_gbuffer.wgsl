@@ -1,0 +1,68 @@
+struct BlenderSceneUniforms {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos_exposure: vec4<f32>,
+    bounds_min_lights: vec4<f32>,
+    bounds_max_bounces: vec4<f32>,
+    sky_horizon: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    flags: vec4<u32>,
+    dims: vec4<u32>,
+    c0_dims: vec4<u32>,
+    c1_dims: vec4<u32>,
+    c2_dims: vec4<u32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> scene: BlenderSceneUniforms;
+
+struct VertexInput {
+    @location(0) pos_rough: vec4<f32>,
+    @location(1) normal_metal: vec4<f32>,
+    @location(2) albedo_ao: vec4<f32>,
+    @location(3) emission_pad: vec4<f32>,
+    @location(4) uv_pad: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) albedo_ao: vec4<f32>,
+    @location(3) emission_rough: vec4<f32>,
+    @location(4) metal_uv: vec3<f32>,
+};
+
+@vertex
+fn vs_main(v: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.clip_pos = scene.view_proj * vec4<f32>(v.pos_rough.xyz, 1.0);
+    out.world_pos = v.pos_rough.xyz;
+    out.world_normal = v.normal_metal.xyz;
+    out.albedo_ao = v.albedo_ao;
+    out.emission_rough = vec4<f32>(v.emission_pad.xyz, v.pos_rough.w);
+    out.metal_uv = vec3<f32>(v.normal_metal.w, v.uv_pad.x, v.uv_pad.y);
+    return out;
+}
+
+struct GBufferOutput {
+    @location(0) pos_rough: vec4<f32>,
+    @location(1) normal_metal: vec4<f32>,
+    @location(2) albedo_mask: vec4<f32>,
+    @location(3) emission_ao: vec4<f32>,
+};
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> GBufferOutput {
+    var n = normalize(in.world_normal);
+    if (!is_front) {
+        n = -n;
+    }
+
+    var out: GBufferOutput;
+    out.pos_rough = vec4<f32>(in.world_pos, clamp(in.emission_rough.w, 0.05, 0.99));
+    out.normal_metal = vec4<f32>(n, clamp(in.metal_uv.x, 0.0, 1.0));
+    out.albedo_mask = vec4<f32>(clamp(in.albedo_ao.rgb, vec3<f32>(0.01), vec3<f32>(0.99)), 1.0);
+    out.emission_ao = vec4<f32>(max(in.emission_rough.xyz, vec3<f32>(0.0)), in.albedo_ao.w);
+    return out;
+}

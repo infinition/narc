@@ -1,0 +1,443 @@
+bl_info = {
+    "name": "NARC-RC (Metal Radiance Cascades)",
+    "author": "infinition",
+    "version": (0, 2, 0),
+    "blender": (4, 2, 0),
+    "location": "Render Properties > Render Engine > NARC-RC",
+    "description": "Real-time GPU Radiance Cascades (FP16 3D Textures + BVH Ray-Traced GI & Shadows) on Apple Silicon Metal via Rust/wgpu.",
+    "category": "Render",
+}
+
+import bpy
+import gpu
+from gpu_extras.presets import draw_texture_2d
+from mathutils import Matrix
+import numpy as np
+
+from .bridge import NarcBlenderRenderConfig, NarcEngineHandle
+from .i18n import tr
+from .scene_sync import create_narc_test_scene, extract_world_sky, sync_geometry_and_bake, sync_lights
+
+
+# OpenGL NDC z in [-1, 1] -> WebGPU/Metal NDC z in [0, 1]
+_GL_TO_WGPU = Matrix((
+    (1.0, 0.0, 0.0, 0.0),
+    (0.0, 1.0, 0.0, 0.0),
+    (0.0, 0.0, 0.5, 0.5),
+    (0.0, 0.0, 0.0, 1.0),
+))
+
+_MODE_MAP = {
+    "NARC_RC": 0,
+    "REFERENCE": 1,
+    "GI_CACHE": 2,
+    "HEATMAP": 3,
+}
+
+
+def _tag_redraw(self, context):
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+def _on_bake_param_changed(self, context):
+    try:
+        eng = NarcEngineHandle.get()
+        if eng.scene_synced and context.scene is not None:
+            sky_h, sky_z, sky_str = extract_world_sky(context.scene)
+            eng.rebake_cascades(sky_h, sky_z, sky_str, self.gi_intensity, self.bake_spp)
+    except Exception:
+        pass
+    _tag_redraw(self, context)
+
+
+class NarcRcSceneSettings(bpy.types.PropertyGroup):
+    render_mode: bpy.props.EnumProperty(
+        name="Mode",
+        items=[
+            ("NARC_RC", "NARC-RC (3D FP16 Cascades)", "Hardware FP16 3D Radiance Cascades lookup"),
+            ("REFERENCE", "Reference (BVH Path Tracer)", "Live per-pixel GPU BVH path-traced GI"),
+            ("GI_CACHE", "GI Cache Only", "Raw demodulated irradiance cache visualization"),
+            ("HEATMAP", "Error Heatmap", "Amplified |Reference - NARC-RC| error"),
+        ],
+        default="NARC_RC",
+        update=_tag_redraw,
+    )
+    demodulate: bpy.props.BoolProperty(
+        name="Demodulate",
+        default=True,
+        update=_tag_redraw,
+    )
+    shadows_enabled: bpy.props.BoolProperty(
+        name="Dynamic BVH Shadows",
+        default=True,
+        update=_tag_redraw,
+    )
+    split_screen: bpy.props.BoolProperty(
+        name="Split Compare",
+        default=False,
+        update=_tag_redraw,
+    )
+    split_x: bpy.props.FloatProperty(
+        name="Split Curtain",
+        default=0.5,
+        min=0.05,
+        max=0.95,
+        subtype="FACTOR",
+        update=_tag_redraw,
+    )
+    gi_intensity: bpy.props.FloatProperty(
+        name="GI Intensity",
+        default=1.0,
+        min=0.0,
+        max=4.0,
+        update=_on_bake_param_changed,
+    )
+    exposure: bpy.props.FloatProperty(
+        name="Exposure",
+        default=1.0,
+        min=0.1,
+        max=4.0,
+        update=_tag_redraw,
+    )
+    bake_spp: bpy.props.IntProperty(
+        name="Bake Rays",
+        default=12,
+        min=4,
+        max=32,
+        update=_on_bake_param_changed,
+    )
+    ref_spp: bpy.props.IntProperty(
+        name="Ref Rays",
+        default=8,
+        min=1,
+        max=32,
+        update=_tag_redraw,
+    )
+    heatmap_gain: bpy.props.FloatProperty(
+        name="Heatmap Gain",
+        default=10.0,
+        min=1.0,
+        max=30.0,
+        update=_tag_redraw,
+    )
+    viewport_scale: bpy.props.FloatProperty(
+        name="Viewport Scale",
+        default=1.0,
+        min=0.25,
+        max=1.0,
+        subtype="FACTOR",
+        update=_tag_redraw,
+    )
+    ui_lang: bpy.props.EnumProperty(
+        name="Language",
+        items=[
+            ("AUTO", "Auto", "Match Blender UI locale"),
+            ("FR", "FR", "Francais"),
+            ("EN", "EN", "English"),
+        ],
+        default="AUTO",
+        update=_tag_redraw,
+    )
+
+
+def _matrix_to_col_major_cfloat16(m: Matrix):
+    arr = np.array(m, dtype=np.float32)
+    flat_col = np.ascontiguousarray(arr.T.reshape(16), dtype=np.float32)
+    return (ctypes.c_float * 16)(*flat_col.tolist())
+
+
+import ctypes
+
+
+def _build_render_config(scene, view_mat: Matrix, proj_mat: Matrix, frame_seed: int) -> NarcBlenderRenderConfig:
+    vp = _GL_TO_WGPU @ proj_mat @ view_mat
+    inv_vp = vp.inverted_safe()
+    cam_pos = view_mat.inverted_safe().translation
+    sky_h, sky_z, sky_str = extract_world_sky(scene)
+    props = scene.narc_rc
+
+    cfg = NarcBlenderRenderConfig()
+    cfg.view_proj_col_major = _matrix_to_col_major_cfloat16(vp)
+    cfg.inv_view_proj_col_major = _matrix_to_col_major_cfloat16(inv_vp)
+    cfg.camera_pos = (ctypes.c_float * 3)(cam_pos.x, cam_pos.y, cam_pos.z)
+    cfg.exposure = float(props.exposure)
+    cfg.sky_horizon = (ctypes.c_float * 3)(*sky_h)
+    cfg.sky_strength = float(sky_str)
+    cfg.sky_zenith = (ctypes.c_float * 3)(*sky_z)
+    cfg.gi_intensity = float(props.gi_intensity)
+    cfg.render_mode = _MODE_MAP.get(props.render_mode, 0)
+    cfg.demodulate = 1 if props.demodulate else 0
+    cfg.shadows_enabled = 1 if props.shadows_enabled else 0
+    cfg.split_screen = 1 if props.split_screen else 0
+    cfg.split_x = float(props.split_x)
+    cfg.heatmap_gain = float(props.heatmap_gain)
+    cfg.ref_spp = int(props.ref_spp)
+    cfg.bake_spp = int(props.bake_spp)
+    cfg.frame_seed = int(frame_seed & 0xFFFF)
+    cfg.pad = 0
+    return cfg
+
+
+class NarcRcRenderEngine(bpy.types.RenderEngine):
+    bl_idname = "NARC_RC"
+    bl_label = "NARC-RC (Metal Radiance Cascades)"
+    bl_use_preview = False
+    bl_use_shading_nodes_custom = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._rgba_buf = None
+        self._buf_dims = (0, 0)
+        self._frame_counter = 0
+
+    def _ensure_rgba_buf(self, width: int, height: int):
+        if self._rgba_buf is None or self._buf_dims != (width, height):
+            self._rgba_buf = np.empty((height, width, 4), dtype=np.uint8)
+            self._buf_dims = (width, height)
+        return self._rgba_buf
+
+    def render(self, depsgraph):
+        scene = depsgraph.scene
+        scale = scene.render.resolution_percentage / 100.0
+        width = max(1, int(scene.render.resolution_x * scale))
+        height = max(1, int(scene.render.resolution_y * scale))
+
+        eng = NarcEngineHandle.get()
+        props = scene.narc_rc
+        sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
+
+        cam = scene.camera
+        if cam is None:
+            view_mat = Matrix.Translation((0.0, -6.0, 2.2)).inverted()
+            proj_mat = Matrix.Identity(4)
+        else:
+            view_mat = cam.matrix_world.inverted()
+            proj_mat = cam.calc_matrix_camera(
+                depsgraph,
+                x=width,
+                y=height,
+                scale_x=scene.render.pixel_aspect_x,
+                scale_y=scene.render.pixel_aspect_y,
+            )
+
+        self._frame_counter += 1
+        cfg = _build_render_config(scene, view_mat, proj_mat, self._frame_counter)
+        rgba8 = self._ensure_rgba_buf(width, height)
+        eng.render_rgba8(width, height, cfg, rgba8)
+
+        # Convert sRGB u8 to linear float32 for Blender's scene-linear Combined pass
+        srgb_f = rgba8.astype(np.float32) * (1.0 / 255.0)
+        linear_rgb = np.where(srgb_f[:, :, :3] <= 0.04045, srgb_f[:, :, :3] / 12.92, ((srgb_f[:, :, :3] + 0.055) / 1.055) ** 2.4)
+        out_f = np.empty((height * width, 4), dtype=np.float32)
+        out_f[:, :3] = linear_rgb.reshape((-1, 3))
+        out_f[:, 3] = 1.0
+
+        result = self.begin_result(0, 0, width, height)
+        layer = result.layers[0].passes["Combined"]
+        layer.rect.foreach_set(out_f.ravel())
+        self.end_result(result)
+
+    def view_update(self, context, depsgraph):
+        eng = NarcEngineHandle.get()
+        scene = depsgraph.scene
+        props = scene.narc_rc
+
+        # Detect whether geometry/materials changed or only lights/camera moved
+        need_full_rebuild = not eng.scene_synced
+        only_lights_dirty = False
+
+        if not need_full_rebuild:
+            for update in depsgraph.updates:
+                id_data = update.id
+                if isinstance(id_data, (bpy.types.Object, bpy.types.Mesh, bpy.types.Material)):
+                    if isinstance(id_data, bpy.types.Object) and id_data.type in {"LIGHT", "CAMERA"}:
+                        if id_data.type == "LIGHT":
+                            only_lights_dirty = True
+                    else:
+                        need_full_rebuild = True
+                        break
+                elif isinstance(id_data, bpy.types.Light):
+                    only_lights_dirty = True
+                elif isinstance(id_data, bpy.types.World):
+                    need_full_rebuild = True
+                    break
+
+        if need_full_rebuild:
+            sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
+        elif only_lights_dirty:
+            sync_lights(eng, depsgraph)
+
+    def view_draw(self, context, depsgraph):
+        region = context.region
+        rv3d = context.region_data
+        if region is None or rv3d is None:
+            return
+
+        scene = depsgraph.scene
+        props = scene.narc_rc
+        eng = NarcEngineHandle.get()
+        if not eng.scene_synced:
+            sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
+
+        scale = float(props.viewport_scale)
+        rw = max(64, int(region.width * scale))
+        rh = max(64, int(region.height * scale))
+
+        self._frame_counter += 1
+        cfg = _build_render_config(scene, rv3d.view_matrix, rv3d.window_matrix, self._frame_counter)
+        rgba8 = self._ensure_rgba_buf(rw, rh)
+        eng.render_rgba8(rw, rh, cfg, rgba8)
+
+        # Blit directly into Blender 3D Viewport via gpu.types.GPUTexture
+        gpu_buf = gpu.types.Buffer("UBYTE", rw * rh * 4, rgba8.ravel())
+        tex = gpu.types.GPUTexture((rw, rh), format="RGBA8", data=gpu_buf)
+        gpu.state.blend_set("NONE")
+        draw_texture_2d(tex, (0.0, 0.0), float(region.width), float(region.height))
+
+        stats = eng.get_stats()
+        ms = max(float(stats.last_frame_ms), 0.01)
+        fps = 1000.0 / ms
+        header_msg = tr(
+            "status.viewport",
+            scene=scene,
+            ms=ms,
+            fps=fps,
+            bake=float(stats.last_bake_ms),
+            vram=float(stats.cache_vram_mb),
+            tris=int(stats.triangle_count),
+        )
+        self.update_stats(header_msg, "")
+
+
+class NARC_OT_rebake_cascades(bpy.types.Operator):
+    bl_idname = "narc_rc.rebake_cascades"
+    bl_label = "Rebake Radiance Cascades"
+
+    def execute(self, context):
+        eng = NarcEngineHandle.get()
+        depsgraph = context.evaluated_depsgraph_get()
+        scene = context.scene
+        props = scene.narc_rc
+        sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
+        _tag_redraw(self, context)
+        return {"FINISHED"}
+
+
+class NARC_OT_create_demo_scene(bpy.types.Operator):
+    bl_idname = "narc_rc.create_demo_scene"
+    bl_label = "Create NARC-RC GI Test Scene"
+
+    def execute(self, context):
+        create_narc_test_scene(context)
+        eng = NarcEngineHandle.get()
+        eng.scene_synced = False
+        _tag_redraw(self, context)
+        return {"FINISHED"}
+
+
+class NARC_PT_render_settings(bpy.types.Panel):
+    bl_label = "NARC-RC Radiance Cascades"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "render"
+    COMPAT_ENGINES = {"NARC_RC"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        props = scene.narc_rc
+
+        layout.prop(props, "ui_lang", text=tr("prop.lang", scene))
+        layout.separator()
+
+        layout.prop(props, "render_mode", text=tr("prop.mode", scene))
+        layout.prop(props, "demodulate", text=tr("prop.demodulate", scene))
+        layout.prop(props, "shadows_enabled", text=tr("prop.shadows", scene))
+        layout.prop(props, "split_screen", text=tr("prop.split_screen", scene))
+        if props.split_screen:
+            layout.prop(props, "split_x", text=tr("prop.split_x", scene), slider=True)
+
+        layout.separator()
+        col = layout.column(align=True)
+        col.prop(props, "gi_intensity", text=tr("prop.gi_intensity", scene))
+        col.prop(props, "exposure", text=tr("prop.exposure", scene))
+        col.prop(props, "viewport_scale", text=tr("prop.viewport_scale", scene), slider=True)
+        col.prop(props, "bake_spp", text=tr("prop.bake_spp", scene))
+        col.prop(props, "ref_spp", text=tr("prop.ref_spp", scene))
+        if props.render_mode == "HEATMAP":
+            col.prop(props, "heatmap_gain", text=tr("prop.heatmap_gain", scene))
+
+        layout.separator()
+        layout.label(text=tr("panel.actions_title", scene))
+        layout.operator("narc_rc.rebake_cascades", text=tr("op.rebake", scene), icon="FILE_REFRESH")
+        layout.operator("narc_rc.create_demo_scene", text=tr("op.create_demo", scene), icon="SCENE_DATA")
+
+        # Live GPU telemetry box
+        try:
+            if NarcEngineHandle._instance is not None:
+                stats = NarcEngineHandle._instance.get_stats()
+                box = layout.box()
+                box.label(text=tr("panel.stats_title", scene), icon="PREFERENCES")
+                fps = 1000.0 / max(float(stats.last_frame_ms), 0.01)
+                box.label(text=f"{tr('stat.gpu_frame', scene)}: {stats.last_frame_ms:.2f} ms ({fps:.0f} FPS)")
+                box.label(text=f"{tr('stat.gpu_bake', scene)}: {stats.last_bake_ms:.1f} ms")
+                box.label(text=f"{tr('stat.vram', scene)}: {stats.cache_vram_mb:.2f} MiB")
+                box.label(text=f"{tr('stat.tris', scene)}: {stats.triangle_count}")
+                box.label(text=f"{tr('stat.lights', scene)}: {stats.light_count}")
+        except Exception:
+            pass
+
+
+def _get_compat_panels():
+    exclude = {
+        "RENDER_PT_eevee_sampling",
+        "RENDER_PT_eevee_shadows",
+        "RENDER_PT_eevee_raytracing",
+        "RENDER_PT_eevee_volumes",
+        "RENDER_PT_eevee_motion_blur",
+        "RENDER_PT_eevee_depth_of_field",
+        "RENDER_PT_eevee_performance",
+    }
+    panels = []
+    for panel in bpy.types.Panel.__subclasses__():
+        if hasattr(panel, "COMPAT_ENGINES") and "BLENDER_RENDER" in panel.COMPAT_ENGINES:
+            if panel.__name__ not in exclude:
+                panels.append(panel)
+        elif hasattr(panel, "COMPAT_ENGINES") and "BLENDER_EEVEE" in panel.COMPAT_ENGINES:
+            if panel.__name__.startswith(("DATA_PT_", "MATERIAL_PT_", "WORLD_PT_", "EEVEE_MATERIAL_PT_", "EEVEE_WORLD_PT_")):
+                panels.append(panel)
+    return panels
+
+
+_CLASSES = (
+    NarcRcSceneSettings,
+    NarcRcRenderEngine,
+    NARC_OT_rebake_cascades,
+    NARC_OT_create_demo_scene,
+    NARC_PT_render_settings,
+)
+
+
+def register():
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.narc_rc = bpy.props.PointerProperty(type=NarcRcSceneSettings)
+    for panel in _get_compat_panels():
+        panel.COMPAT_ENGINES.add("NARC_RC")
+
+
+def unregister():
+    for panel in _get_compat_panels():
+        panel.COMPAT_ENGINES.discard("NARC_RC")
+    if hasattr(bpy.types.Scene, "narc_rc"):
+        del bpy.types.Scene.narc_rc
+    for cls in reversed(_CLASSES):
+        bpy.utils.unregister_class(cls)
+    NarcEngineHandle.shutdown()

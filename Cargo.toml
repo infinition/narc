@@ -5,6 +5,7 @@ members = [
     "crates/narc-bake",
     "crates/narc-render",
     "crates/narc-app",
+    "crates/narc-blender",
 ]
 default-members = ["crates/narc-app"]
 

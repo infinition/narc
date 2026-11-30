@@ -1365,6 +1365,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "narc-blender"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "narc-core",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "narc-core"
 version = "0.1.0"
 dependencies = [

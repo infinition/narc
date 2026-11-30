@@ -3,3 +3,7 @@
 /cache
 .DS_Store
 *.bin
+*.dylib
+__pycache__/
+*.pyc
+

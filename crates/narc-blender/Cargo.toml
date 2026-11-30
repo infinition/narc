@@ -1,0 +1,18 @@
+[package]
+name = "narc-blender"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "narc_blender"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+narc-core = { path = "../narc-core" }
+pollster.workspace = true
+wgpu.workspace = true
