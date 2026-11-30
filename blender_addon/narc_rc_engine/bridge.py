@@ -20,6 +20,8 @@ class NarcMaterialDesc(ctypes.Structure):
         ("metallic_tex", ctypes.c_int32),
         ("emission_tex", ctypes.c_int32),
         ("alpha_tex", ctypes.c_int32),
+        ("use_vcolor", ctypes.c_int32),
+        ("use_obj_color", ctypes.c_int32),
     ]
 
 
@@ -137,11 +139,13 @@ class NarcEngineHandle:
         self.lib.narc_blender_push_material.restype = c_u32
 
         self.lib.narc_blender_push_mesh_data.argtypes = [
-            c_vp, c_fp, c_fp, c_fp, c_u32, c_u32p, c_u32
+            c_vp, c_fp, c_fp, c_fp, c_fp, c_u32, c_u32p, c_u32
         ]
         self.lib.narc_blender_push_mesh_data.restype = c_i32
 
-        self.lib.narc_blender_push_mesh_instance.argtypes = [c_vp, c_i32, c_u32, c_fp]
+        self.lib.narc_blender_push_mesh_instance.argtypes = [
+            c_vp, c_i32, c_u32, c_fp, c_f, c_f, c_f
+        ]
         self.lib.narc_blender_push_mesh_instance.restype = None
 
         self.lib.narc_blender_clear_lights.argtypes = [c_vp]
@@ -220,6 +224,7 @@ class NarcEngineHandle:
         normals: np.ndarray,
         uvs: np.ndarray,
         indices: np.ndarray,
+        colors: np.ndarray = None,
     ) -> int:
         pos_c = np.ascontiguousarray(positions, dtype=np.float32)
         nrm_c = np.ascontiguousarray(normals, dtype=np.float32)
@@ -232,25 +237,36 @@ class NarcEngineHandle:
             uv_ptr = uv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         else:
             uv_ptr = ctypes.POINTER(ctypes.c_float)()
+        if colors is not None and colors.size >= vcount * 4:
+            col_c = np.ascontiguousarray(colors, dtype=np.float32)
+            col_ptr = col_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        else:
+            col_ptr = ctypes.POINTER(ctypes.c_float)()
         return int(
             self.lib.narc_blender_push_mesh_data(
                 self.ptr,
                 pos_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 nrm_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 uv_ptr,
+                col_ptr,
                 vcount,
                 idx_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
                 idx_c.size,
             )
         )
 
-    def push_mesh_instance(self, mesh_id: int, mat_id: int, model_col_major: np.ndarray):
+    def push_mesh_instance(
+        self, mesh_id: int, mat_id: int, model_col_major: np.ndarray, obj_color=(1.0, 1.0, 1.0)
+    ):
         m = np.ascontiguousarray(model_col_major, dtype=np.float32)
         self.lib.narc_blender_push_mesh_instance(
             self.ptr,
             int(mesh_id),
             int(mat_id),
             m.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            float(obj_color[0]),
+            float(obj_color[1]),
+            float(obj_color[2]),
         )
 
     def clear_lights(self):

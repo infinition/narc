@@ -7,25 +7,202 @@ from mathutils import Vector
 from .bridge import NarcMaterialDesc
 
 
-def _find_upstream_image(socket, visited=None, max_depth=8):
-    """Recursively traces shader links upstream to find a Blender Image Texture node."""
+def _trace_socket_sources(socket, visited=None, max_depth=12, group_stack=None):
+    """Recursively traces a shader socket upstream (including entering and exiting ShaderNodeGroups).
+    Returns dict with keys: image, vcolor_attr, use_obj_color, fallback_rgb.
+    """
+    info = {
+        "image": None,
+        "vcolor_attr": None,
+        "use_obj_color": False,
+        "fallback_rgb": None,
+    }
     if socket is None or not socket.is_linked or max_depth <= 0:
-        return None
+        return info
     if visited is None:
         visited = set()
+    if group_stack is None:
+        group_stack = ()
+
     for link in socket.links:
         node = link.from_node
-        if node is None or node in visited:
+        if node is None:
             continue
-        visited.add(node)
+        key = (node.as_pointer(), getattr(link.from_socket, "name", ""), len(group_stack))
+        if key in visited:
+            continue
+        visited.add(key)
+
         if node.type == "TEX_IMAGE" and node.image is not None:
-            return node.image
+            info["image"] = node.image
+            return info
+
+        if node.type == "VERTEX_COLOR":
+            info["vcolor_attr"] = getattr(node, "layer_name", "") or "__ACTIVE__"
+            return info
+
+        if node.type == "ATTRIBUTE":
+            attr_name = getattr(node, "attribute_name", "")
+            if attr_name:
+                info["vcolor_attr"] = attr_name
+                return info
+
+        if node.type == "OBJECT_INFO" and getattr(link.from_socket, "name", "") == "Color":
+            info["use_obj_color"] = True
+            return info
+
+        if node.type == "GROUP_INPUT" and len(group_stack) > 0:
+            outer_group = group_stack[-1]
+            parent_stack = group_stack[:-1]
+            in_name = getattr(link.from_socket, "name", "")
+            outer_sock = outer_group.inputs.get(in_name)
+            if outer_sock is not None:
+                if outer_sock.is_linked:
+                    sub = _trace_socket_sources(outer_sock, visited, max_depth - 1, parent_stack)
+                    if sub["image"] is not None:
+                        return sub
+                    if sub["vcolor_attr"] is not None and info["vcolor_attr"] is None:
+                        info["vcolor_attr"] = sub["vcolor_attr"]
+                    if sub["use_obj_color"]:
+                        info["use_obj_color"] = True
+                    if sub["fallback_rgb"] is not None and info["fallback_rgb"] is None:
+                        info["fallback_rgb"] = sub["fallback_rgb"]
+                elif outer_sock.type == "RGBA" and info["fallback_rgb"] is None:
+                    c = outer_sock.default_value
+                    info["fallback_rgb"] = (float(c[0]), float(c[1]), float(c[2]))
+            continue
+
+        if node.type == "RGB":
+            c = node.outputs[0].default_value
+            info["fallback_rgb"] = (float(c[0]), float(c[1]), float(c[2]))
+
+        if node.type == "VALTORGB" and hasattr(node, "color_ramp"):
+            elems = node.color_ramp.elements
+            if len(elems) > 0:
+                mid = elems[len(elems) // 2].color
+                info["fallback_rgb"] = (float(mid[0]), float(mid[1]), float(mid[2]))
+
+        if node.type == "GROUP" and node.node_tree is not None:
+            # Trace from the matching Group Output inside the group's node tree, carrying this group on the stack
+            out_name = link.from_socket.name
+            child_stack = group_stack + (node,)
+            for gn in node.node_tree.nodes:
+                if gn.type == "GROUP_OUTPUT":
+                    gsock = gn.inputs.get(out_name)
+                    if gsock is not None and gsock.is_linked:
+                        sub = _trace_socket_sources(gsock, visited, max_depth - 1, child_stack)
+                        if sub["image"] is not None:
+                            return sub
+                        if sub["vcolor_attr"] is not None and info["vcolor_attr"] is None:
+                            info["vcolor_attr"] = sub["vcolor_attr"]
+                        if sub["use_obj_color"]:
+                            info["use_obj_color"] = True
+                        if sub["fallback_rgb"] is not None and info["fallback_rgb"] is None:
+                            info["fallback_rgb"] = sub["fallback_rgb"]
+            # Also trace linked color/value inputs of the group itself
+            for inp in node.inputs:
+                if inp.is_linked:
+                    sub = _trace_socket_sources(inp, visited, max_depth - 1, group_stack)
+                    if sub["image"] is not None:
+                        return sub
+                    if sub["vcolor_attr"] is not None and info["vcolor_attr"] is None:
+                        info["vcolor_attr"] = sub["vcolor_attr"]
+                    if sub["use_obj_color"]:
+                        info["use_obj_color"] = True
+                    if sub["fallback_rgb"] is not None and info["fallback_rgb"] is None:
+                        info["fallback_rgb"] = sub["fallback_rgb"]
+                elif inp.type == "RGBA" and info["fallback_rgb"] is None:
+                    c = inp.default_value
+                    info["fallback_rgb"] = (float(c[0]), float(c[1]), float(c[2]))
+            continue
+
         for inp in node.inputs:
             if inp.is_linked:
-                img = _find_upstream_image(inp, visited, max_depth - 1)
-                if img is not None:
-                    return img
-    return None
+                sub = _trace_socket_sources(inp, visited, max_depth - 1, group_stack)
+                if sub["image"] is not None:
+                    return sub
+                if sub["vcolor_attr"] is not None and info["vcolor_attr"] is None:
+                    info["vcolor_attr"] = sub["vcolor_attr"]
+                if sub["use_obj_color"]:
+                    info["use_obj_color"] = True
+                if sub["fallback_rgb"] is not None and info["fallback_rgb"] is None:
+                    info["fallback_rgb"] = sub["fallback_rgb"]
+            elif inp.type == "RGBA" and node.type in {"MIX", "MIX_RGB"} and info["fallback_rgb"] is None:
+                c = inp.default_value
+                info["fallback_rgb"] = (float(c[0]), float(c[1]), float(c[2]))
+
+    return info
+
+
+def _find_upstream_image(socket, visited=None, max_depth=10, group_stack=None):
+    return _trace_socket_sources(socket, visited, max_depth, group_stack)["image"]
+
+
+def _find_primary_shader_node(node_tree, visited=None, max_depth=10, group_stack=()):
+    """Walks backward from Material Output -> Surface through Mix/Add/Group nodes to find the main BSDF.
+    Returns (shader_node, group_stack, alpha_mask_image).
+    """
+    if node_tree is None or max_depth <= 0:
+        return None, (), None
+    if visited is None:
+        visited = set()
+
+    def walk_socket(sock, depth, gstack):
+        if sock is None or not sock.is_linked or depth <= 0:
+            return None, (), None
+        for link in sock.links:
+            node = link.from_node
+            if node is None or node.as_pointer() in visited:
+                continue
+            visited.add(node.as_pointer())
+            if node.type in {"BSDF_PRINCIPLED", "BSDF_DIFFUSE", "BSDF_GLOSSY", "BSDF_TOON", "EMISSION"}:
+                return node, gstack, None
+            if node.type == "GROUP" and node.node_tree is not None:
+                res, rgstack, ralpha = _find_primary_shader_node(
+                    node.node_tree, visited, depth - 1, gstack + (node,)
+                )
+                if res is not None:
+                    return res, rgstack, ralpha
+            if node.type == "MIX_SHADER":
+                # Check if this Mix Shader is blending with BSDF_TRANSPARENT (alpha cutout card)
+                has_transp = False
+                for inp in node.inputs:
+                    if inp.type == "SHADER" and inp.is_linked:
+                        if inp.links[0].from_node.type == "BSDF_TRANSPARENT":
+                            has_transp = True
+                alpha_img = None
+                if has_transp:
+                    fac_in = node.inputs.get("Fac") or (node.inputs[0] if len(node.inputs) > 0 else None)
+                    alpha_img = _find_upstream_image(fac_in, None, 8, gstack)
+                for inp in node.inputs:
+                    if inp.is_linked and inp.type == "SHADER":
+                        res, rgstack, ralpha = walk_socket(inp, depth - 1, gstack)
+                        if res is not None:
+                            return res, rgstack, ralpha or alpha_img
+            if node.type == "ADD_SHADER":
+                for inp in node.inputs:
+                    if inp.is_linked and inp.type == "SHADER":
+                        res, rgstack, ralpha = walk_socket(inp, depth - 1, gstack)
+                        if res is not None:
+                            return res, rgstack, ralpha
+            for inp in node.inputs:
+                if inp.is_linked:
+                    res, rgstack, ralpha = walk_socket(inp, depth - 1, gstack)
+                    if res is not None:
+                        return res, rgstack, ralpha
+        return None, (), None
+
+    for n in node_tree.nodes:
+        if n.type in {"OUTPUT_MATERIAL", "GROUP_OUTPUT"}:
+            surf = n.inputs.get("Surface") or (n.inputs[0] if len(n.inputs) > 0 else None)
+            found, fgstack, falpha = walk_socket(surf, max_depth, group_stack)
+            if found is not None:
+                return found, fgstack, falpha
+
+    for n in node_tree.nodes:
+        if n.type in {"BSDF_PRINCIPLED", "BSDF_DIFFUSE", "BSDF_TOON", "EMISSION"}:
+            return n, group_stack, None
+    return None, (), None
 
 
 def _find_normal_strength(normal_socket) -> float:
@@ -44,6 +221,12 @@ def _extract_image_rgba8(img):
     if img is None:
         return None
     w, h = img.size[0], img.size[1]
+    if w <= 0 or h <= 0:
+        try:
+            img.reload()
+            w, h = img.size[0], img.size[1]
+        except Exception:
+            return None
     if w <= 0 or h <= 0:
         return None
     try:
@@ -141,68 +324,79 @@ class _MaterialRegistry:
         desc.metallic_tex = -1
         desc.emission_tex = -1
         desc.alpha_tex = -1
+        desc.use_vcolor = 0
+        desc.use_obj_color = 0
+
+        vcolor_attr_name = None
 
         if mat is not None and mat.use_nodes and mat.node_tree is not None:
-            bsdf = None
-            emis_node = None
-            for node in mat.node_tree.nodes:
-                if node.type == "BSDF_PRINCIPLED":
-                    bsdf = node
-                    break
-                if node.type == "EMISSION":
-                    emis_node = node
+            shader, gstack, mix_alpha_img = _find_primary_shader_node(mat.node_tree)
 
-            if bsdf is not None:
-                bc_in = bsdf.inputs.get("Base Color")
+            if mix_alpha_img is not None:
+                desc.alpha_tex = self._upload_data_tex(mix_alpha_img)
+                if desc.alpha_tex >= 0:
+                    desc.alpha_cutoff = 0.35
+
+            if shader is not None and shader.type == "BSDF_PRINCIPLED":
+                bc_in = shader.inputs.get("Base Color")
                 if bc_in is not None:
-                    img = _find_upstream_image(bc_in)
-                    if img is not None:
-                        desc.albedo_tex = self._upload_color_tex(img)
+                    src = _trace_socket_sources(bc_in, group_stack=gstack)
+                    if src["image"] is not None:
+                        desc.albedo_tex = self._upload_color_tex(src["image"])
                         desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                    elif src["vcolor_attr"] is not None:
+                        desc.use_vcolor = 1
+                        vcolor_attr_name = src["vcolor_attr"]
+                        desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                    elif src["use_obj_color"]:
+                        desc.use_obj_color = 1
+                        desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                    elif src["fallback_rgb"] is not None:
+                        desc.base_color = (ctypes.c_float * 3)(*src["fallback_rgb"])
                     else:
                         c = bc_in.default_value
                         desc.base_color = (ctypes.c_float * 3)(float(c[0]), float(c[1]), float(c[2]))
 
-                rg_in = bsdf.inputs.get("Roughness")
+                rg_in = shader.inputs.get("Roughness")
                 if rg_in is not None:
                     desc.roughness = float(rg_in.default_value)
-                    img = _find_upstream_image(rg_in)
+                    img = _find_upstream_image(rg_in, group_stack=gstack)
                     if img is not None:
                         desc.roughness_tex = self._upload_data_tex(img)
 
-                mt_in = bsdf.inputs.get("Metallic")
+                mt_in = shader.inputs.get("Metallic")
                 if mt_in is not None:
                     desc.metallic = float(mt_in.default_value)
-                    img = _find_upstream_image(mt_in)
+                    img = _find_upstream_image(mt_in, group_stack=gstack)
                     if img is not None:
                         desc.metallic_tex = self._upload_data_tex(img)
 
-                nm_in = bsdf.inputs.get("Normal")
+                nm_in = shader.inputs.get("Normal")
                 if nm_in is not None and nm_in.is_linked:
-                    img = _find_upstream_image(nm_in)
+                    img = _find_upstream_image(nm_in, group_stack=gstack)
                     if img is not None:
                         desc.normal_tex = self._upload_data_tex(img)
                         desc.normal_strength = _find_normal_strength(nm_in)
 
-                al_in = bsdf.inputs.get("Alpha")
+                al_in = shader.inputs.get("Alpha")
                 if al_in is not None:
                     desc.alpha = float(al_in.default_value)
-                    img = _find_upstream_image(al_in)
+                    img = _find_upstream_image(al_in, group_stack=gstack)
                     if img is not None:
                         desc.alpha_tex = self._upload_data_tex(img)
                         desc.alpha_cutoff = 0.35
                     elif desc.alpha < 0.99:
                         desc.alpha_cutoff = 0.35
 
-                sss_in = bsdf.inputs.get("Subsurface Weight") or bsdf.inputs.get("Subsurface")
+                sss_in = shader.inputs.get("Subsurface Weight") or shader.inputs.get("Subsurface")
                 if sss_in is not None:
                     desc.sss_weight = float(sss_in.default_value)
 
-                em_col = bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")
-                em_str = bsdf.inputs.get("Emission Strength")
+                em_col = shader.inputs.get("Emission Color") or shader.inputs.get("Emission")
+                em_str = shader.inputs.get("Emission Strength")
                 st = float(em_str.default_value) if em_str is not None else 0.0
                 if em_col is not None and st > 0.0:
-                    img = _find_upstream_image(em_col)
+                    img = _find_upstream_image(em_col, group_stack=gstack)
                     if img is not None:
                         desc.emission_tex = self._upload_color_tex(img)
                         desc.emission = (ctypes.c_float * 3)(st, st, st)
@@ -211,11 +405,47 @@ class _MaterialRegistry:
                         desc.emission = (ctypes.c_float * 3)(
                             float(ec[0]) * st, float(ec[1]) * st, float(ec[2]) * st
                         )
-            elif emis_node is not None:
-                c = emis_node.inputs["Color"].default_value
-                st = float(emis_node.inputs["Strength"].default_value)
-                desc.base_color = (ctypes.c_float * 3)(0.05, 0.05, 0.05)
-                desc.emission = (ctypes.c_float * 3)(float(c[0]) * st, float(c[1]) * st, float(c[2]) * st)
+            elif shader is not None and shader.type in {"BSDF_DIFFUSE", "BSDF_TOON", "BSDF_GLOSSY"}:
+                c_in = shader.inputs.get("Color")
+                if c_in is not None:
+                    src = _trace_socket_sources(c_in, group_stack=gstack)
+                    if src["image"] is not None:
+                        desc.albedo_tex = self._upload_color_tex(src["image"])
+                        desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                    elif src["vcolor_attr"] is not None:
+                        desc.use_vcolor = 1
+                        vcolor_attr_name = src["vcolor_attr"]
+                        desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                    elif src["use_obj_color"]:
+                        desc.use_obj_color = 1
+                        desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                    elif src["fallback_rgb"] is not None:
+                        desc.base_color = (ctypes.c_float * 3)(*src["fallback_rgb"])
+                    else:
+                        c = c_in.default_value
+                        desc.base_color = (ctypes.c_float * 3)(float(c[0]), float(c[1]), float(c[2]))
+                rg_in = shader.inputs.get("Roughness")
+                if rg_in is not None:
+                    desc.roughness = float(rg_in.default_value)
+                if shader.type == "BSDF_GLOSSY":
+                    desc.metallic = 0.85
+            elif shader is not None and shader.type == "EMISSION":
+                c_in = shader.inputs.get("Color")
+                st_in = shader.inputs.get("Strength")
+                st = float(st_in.default_value) if st_in is not None else 1.0
+                if c_in is not None:
+                    src = _trace_socket_sources(c_in, group_stack=gstack)
+                    if src["image"] is not None:
+                        desc.emission_tex = self._upload_color_tex(src["image"])
+                        desc.emission = (ctypes.c_float * 3)(st, st, st)
+                    elif src["vcolor_attr"] is not None:
+                        desc.use_vcolor = 1
+                        vcolor_attr_name = src["vcolor_attr"]
+                        desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                    else:
+                        c = c_in.default_value
+                        desc.base_color = (ctypes.c_float * 3)(0.05, 0.05, 0.05)
+                        desc.emission = (ctypes.c_float * 3)(float(c[0]) * st, float(c[1]) * st, float(c[2]) * st)
         elif mat is not None:
             dc = getattr(mat, "diffuse_color", (0.72, 0.72, 0.72, 1.0))
             desc.base_color = (ctypes.c_float * 3)(float(dc[0]), float(dc[1]), float(dc[2]))
@@ -223,8 +453,8 @@ class _MaterialRegistry:
             desc.metallic = float(getattr(mat, "metallic", 0.0))
 
         mat_id = self.eng.push_material(desc)
-        self.mat_cache[key] = mat_id
-        return mat_id
+        self.mat_cache[key] = (mat_id, vcolor_attr_name)
+        return mat_id, vcolor_attr_name
 
 
 def extract_world_sky(scene):
@@ -311,8 +541,54 @@ def sync_lights(engine_handle, depsgraph):
     engine_handle.upload_lights()
 
 
-def _extract_mesh_slots(mesh, engine_handle):
-    """Extracts indexed geometry per material slot with seam-accurate UVs and flat/smooth normals.
+def _extract_color_attribute(mesh, num_verts: int, num_loops: int, preferred_name=None):
+    """Returns (domain_str, rgba_float32_array) from mesh.color_attributes or mesh.attributes."""
+    attr = None
+    attrs = getattr(mesh, "color_attributes", None)
+    if attrs is not None and len(attrs) > 0:
+        if preferred_name and preferred_name != "__ACTIVE__":
+            attr = attrs.get(preferred_name)
+        if attr is None:
+            attr = attrs.active_color or attrs[0]
+
+    # Fallback: Geometry Nodes Store Named Attribute (may live in mesh.attributes as FLOAT_COLOR/BYTE_COLOR/FLOAT_VECTOR)
+    if attr is None and preferred_name and preferred_name != "__ACTIVE__":
+        all_attrs = getattr(mesh, "attributes", None)
+        if all_attrs is not None:
+            cand = all_attrs.get(preferred_name)
+            if cand is not None and cand.data_type in {"FLOAT_COLOR", "BYTE_COLOR", "FLOAT_VECTOR"}:
+                attr = cand
+
+    if attr is None:
+        return None, None
+
+    try:
+        n = len(attr.data)
+        dtype = getattr(attr, "data_type", "FLOAT_COLOR")
+        if dtype == "FLOAT_VECTOR":
+            buf = np.empty(n * 3, dtype=np.float32)
+            attr.data.foreach_get("vector", buf)
+            rgb = buf.reshape((n, 3))
+            rgba = np.ones((n, 4), dtype=np.float32)
+            rgba[:, :3] = rgb
+        else:
+            buf = np.empty(n * 4, dtype=np.float32)
+            attr.data.foreach_get("color", buf)
+            rgba = buf.reshape((n, 4))
+
+        if attr.domain == "POINT" and n == num_verts:
+            return "POINT", rgba
+        if attr.domain == "CORNER" and n == num_loops:
+            return "CORNER", rgba
+        if attr.domain == "FACE" and n == len(mesh.polygons):
+            return "FACE", rgba
+    except Exception:
+        return None, None
+    return None, None
+
+
+def _extract_mesh_slots(mesh, engine_handle, preferred_vcol_name=None):
+    """Extracts indexed geometry per material slot with seam-accurate UVs, vertex colors, and normals.
     Returns dict[slot_idx -> mesh_id].
     """
     mesh.calc_loop_triangles()
@@ -339,6 +615,7 @@ def _extract_mesh_slots(mesh, engine_handle):
     uv_layer = mesh.uv_layers.active
     num_loops = len(mesh.loops)
     has_uv = uv_layer is not None and num_loops > 0
+    col_domain, col_data = _extract_color_attribute(mesh, num_verts, num_loops, preferred_vcol_name)
 
     slot_to_mesh_id = {}
     unique_slots = np.unique(mat_indices)
@@ -346,12 +623,29 @@ def _extract_mesh_slots(mesh, engine_handle):
     # For massive sculpted meshes (> 300k tris), stay strictly vertex-indexed (5x less memory!)
     if num_tris > 300_000:
         v_uv = np.zeros((num_verts, 2), dtype=np.float32)
-        if has_uv:
+        loop_verts = None
+        if has_uv or col_domain == "CORNER":
             loop_verts = np.empty(num_loops, dtype=np.uint32)
             mesh.loops.foreach_get("vertex_index", loop_verts)
+        if has_uv:
             loop_uv = np.empty(num_loops * 2, dtype=np.float32)
             uv_layer.data.foreach_get("uv", loop_uv)
             v_uv[loop_verts] = loop_uv.reshape((num_loops, 2))
+
+        v_col = None
+        if col_domain == "POINT":
+            v_col = col_data
+        elif col_domain == "CORNER" and loop_verts is not None:
+            v_col = np.ones((num_verts, 4), dtype=np.float32)
+            v_col[loop_verts] = col_data
+        elif col_domain == "FACE":
+            poly_idx_hi = np.empty(num_tris, dtype=np.int32)
+            mesh.loop_triangles.foreach_get("polygon_index", poly_idx_hi)
+            v_col = np.ones((num_verts, 4), dtype=np.float32)
+            tri_fc = col_data[np.clip(poly_idx_hi, 0, len(col_data) - 1)]
+            v_col[tri_verts[:, 0]] = tri_fc
+            v_col[tri_verts[:, 1]] = tri_fc
+            v_col[tri_verts[:, 2]] = tri_fc
 
         for slot_idx in unique_slots:
             mask = mat_indices == slot_idx
@@ -362,14 +656,15 @@ def _extract_mesh_slots(mesh, engine_handle):
             sub_pos = v_co[used_verts]
             sub_nrm = v_nrm[used_verts]
             sub_uv = v_uv[used_verts]
+            sub_col = v_col[used_verts].ravel() if v_col is not None else None
             mid = engine_handle.push_mesh_data(
-                sub_pos.ravel(), sub_nrm.ravel(), sub_uv.ravel(), inv_idx.astype(np.uint32)
+                sub_pos.ravel(), sub_nrm.ravel(), sub_uv.ravel(), inv_idx.astype(np.uint32), sub_col
             )
             if mid >= 0:
                 slot_to_mesh_id[int(slot_idx)] = mid
         return slot_to_mesh_id
 
-    # For standard meshes (<= 300k tris): exact per-loop UV seams + exact smooth/flat normals!
+    # For standard meshes (<= 300k tris): exact per-loop UV seams + vertex colors + smooth/flat normals
     tri_loops = np.empty(num_tris * 3, dtype=np.uint32)
     mesh.loop_triangles.foreach_get("loops", tri_loops)
     tri_loops = tri_loops.reshape((num_tris, 3))
@@ -400,9 +695,19 @@ def _extract_mesh_slots(mesh, engine_handle):
         if n_t == 0:
             continue
 
-        pos = v_co[t_v]  # (T, 3, 3)
-        nrm = v_nrm[t_v]  # (T, 3, 3)
+        pos = v_co[t_v]
+        nrm = v_nrm[t_v]
         uv = loop_uv[t_l] if has_uv else np.zeros((n_t, 3, 2), dtype=np.float32)
+
+        if col_domain == "POINT":
+            col = col_data[t_v].ravel()
+        elif col_domain == "CORNER":
+            col = col_data[t_l].ravel()
+        elif col_domain == "FACE":
+            t_p = np.clip(poly_indices[mask], 0, len(col_data) - 1)
+            col = np.repeat(col_data[t_p][:, np.newaxis, :], 3, axis=1).ravel()
+        else:
+            col = None
 
         if not np.all(t_sm):
             e1 = pos[:, 1, :] - pos[:, 0, :]
@@ -414,7 +719,7 @@ def _extract_mesh_slots(mesh, engine_handle):
             nrm[flat_mask] = fn[flat_mask, np.newaxis, :]
 
         idx = np.arange(n_t * 3, dtype=np.uint32)
-        mid = engine_handle.push_mesh_data(pos.ravel(), nrm.ravel(), uv.ravel(), idx)
+        mid = engine_handle.push_mesh_data(pos.ravel(), nrm.ravel(), uv.ravel(), idx, col)
         if mid >= 0:
             slot_to_mesh_id[int(slot_idx)] = mid
 
@@ -439,6 +744,15 @@ def sync_geometry_and_bake(engine_handle, depsgraph, scene, bake_spp: int, gi_in
         data_ptr = obj.data.as_pointer() if obj.data is not None else 0
         use_cache = (obj.type == "MESH") and (len(obj.modifiers) == 0) and (data_ptr != 0)
 
+        slots = obj.material_slots
+        slot_mat_info = {}
+        preferred_vcol = None
+        for s_idx, slot in enumerate(slots):
+            mid_val, vcol_name = mat_reg.get_or_register(slot.material)
+            slot_mat_info[s_idx] = mid_val
+            if vcol_name and preferred_vcol is None:
+                preferred_vcol = vcol_name
+
         if use_cache and data_ptr in mesh_data_cache:
             slot_meshes = mesh_data_cache[data_ptr]
         else:
@@ -449,7 +763,7 @@ def sync_geometry_and_bake(engine_handle, depsgraph, scene, bake_spp: int, gi_in
             if mesh is None:
                 continue
             try:
-                slot_meshes = _extract_mesh_slots(mesh, engine_handle)
+                slot_meshes = _extract_mesh_slots(mesh, engine_handle, preferred_vcol)
             finally:
                 obj.to_mesh_clear()
             if use_cache:
@@ -460,12 +774,15 @@ def sync_geometry_and_bake(engine_handle, depsgraph, scene, bake_spp: int, gi_in
 
         mat_np = np.array(inst.matrix_world, dtype=np.float32)
         model_col_major = np.ascontiguousarray(mat_np.T.reshape(16), dtype=np.float32)
-        slots = obj.material_slots
+        oc = getattr(obj, "color", (1.0, 1.0, 1.0, 1.0))
+        obj_color = (float(oc[0]), float(oc[1]), float(oc[2]))
 
         for slot_idx, mesh_id in slot_meshes.items():
-            mat = slots[slot_idx].material if 0 <= slot_idx < len(slots) else None
-            mat_id = mat_reg.get_or_register(mat)
-            engine_handle.push_mesh_instance(mesh_id, mat_id, model_col_major)
+            if slot_idx in slot_mat_info:
+                mat_id = slot_mat_info[slot_idx]
+            else:
+                mat_id, _ = mat_reg.get_or_register(None)
+            engine_handle.push_mesh_instance(mesh_id, mat_id, model_col_major, obj_color)
 
     sync_lights(engine_handle, depsgraph)
 

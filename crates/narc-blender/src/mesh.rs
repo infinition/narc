@@ -2,18 +2,20 @@ use glam::{Vec2, Vec3};
 
 use crate::types::{BlenderVertexGpu, TEX_ARRAY_SIZE};
 
-/// Builds indexed BlenderVertexGpu array with per-vertex tangent frame for tangent-space normal mapping.
+/// Builds indexed BlenderVertexGpu array with per-vertex tangents, optional vertex colors, and local AABB.
 pub fn build_indexed_vertices_with_tangents(
     positions: &[f32],
     normals: &[f32],
     uvs: &[f32],
+    colors: &[f32],
     indices: &[u32],
-) -> Vec<BlenderVertexGpu> {
+) -> (Vec<BlenderVertexGpu>, Vec3, Vec3) {
     let vcount = positions.len() / 3;
     let mut tan1 = vec![Vec3::ZERO; vcount];
     let mut tan2 = vec![Vec3::ZERO; vcount];
 
     let has_uvs = uvs.len() >= vcount * 2;
+    let has_colors = colors.len() >= vcount * 4;
 
     for tri in indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
@@ -54,11 +56,14 @@ pub fn build_indexed_vertices_with_tangents(
         }
     }
 
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
     let mut out = Vec::with_capacity(vcount);
     for i in 0..vcount {
-        let px = positions[i * 3];
-        let py = positions[i * 3 + 1];
-        let pz = positions[i * 3 + 2];
+        let p = Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+
         let n = if normals.len() >= (i + 1) * 3 {
             Vec3::new(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]).normalize_or_zero()
         } else {
@@ -85,13 +90,29 @@ pub fn build_indexed_vertices_with_tangents(
             (up.cross(n).normalize_or_zero(), 1.0)
         };
 
+        let col = if has_colors {
+            [
+                colors[i * 4],
+                colors[i * 4 + 1],
+                colors[i * 4 + 2],
+                colors[i * 4 + 3],
+            ]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+
         out.push(BlenderVertexGpu {
-            pos_u: [px, py, pz, u],
+            pos_u: [p.x, p.y, p.z, u],
             normal_v: [n.x, n.y, n.z, v],
             tangent: [t_vec.x, t_vec.y, t_vec.z, handedness],
+            color: col,
         });
     }
-    out
+    if vcount == 0 {
+        bmin = Vec3::ZERO;
+        bmax = Vec3::ZERO;
+    }
+    (out, bmin, bmax)
 }
 
 /// Fast bilinear resize of an arbitrary RGBA8 Blender image to TEX_ARRAY_SIZE x TEX_ARRAY_SIZE.

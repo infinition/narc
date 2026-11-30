@@ -167,6 +167,11 @@ class NarcRcSceneSettings(bpy.types.PropertyGroup):
         subtype="FACTOR",
         update=_tag_redraw,
     )
+    adaptive_motion: bpy.props.BoolProperty(
+        name="Adaptive Motion Resolution",
+        default=True,
+        update=_tag_redraw,
+    )
     ui_lang: bpy.props.EnumProperty(
         name="Language",
         items=[
@@ -338,9 +343,19 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
         scene = depsgraph.scene
         props = scene.narc_rc
         eng = NarcEngineHandle.get()
-        scale = float(props.viewport_scale)
-        rw = max(64, int(region.width * scale))
-        rh = max(64, int(region.height * scale))
+        base_scale = float(props.viewport_scale)
+        cam_sig = _camera_signature(rv3d.view_matrix, rv3d.window_matrix, region.width, region.height)
+        is_moving = cam_sig != self._last_cam_sig
+
+        # Adaptive motion resolution: render fast at 0.55x while orbiting heavy scenes,
+        # then snap cleanly to full native resolution + TAA as soon as the camera pauses!
+        if props.adaptive_motion and is_moving:
+            eff_scale = max(0.35, base_scale * 0.55)
+        else:
+            eff_scale = base_scale
+
+        rw = max(64, int(region.width * eff_scale))
+        rh = max(64, int(region.height * eff_scale))
 
         # Non-blocking lock in viewport: if F12 render thread currently owns the GPU engine,
         # reuse last viewport buffer instead of stalling or racing on mapped buffers.
@@ -358,13 +373,12 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
             if not eng.scene_synced:
                 sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
 
-            cam_sig = _camera_signature(rv3d.view_matrix, rv3d.window_matrix, rw, rh)
-            if cam_sig != self._last_cam_sig:
+            if is_moving or self._buf_dims != (rw, rh):
                 eng.accum_count = 0
                 self._last_cam_sig = cam_sig
 
             max_taa = max(1, int(props.taa_samples))
-            if props.render_mode == "HEATMAP":
+            if props.render_mode == "HEATMAP" or (props.adaptive_motion and is_moving):
                 eng.accum_count = 1
             else:
                 eng.accum_count = min(eng.accum_count + 1, max_taa)
@@ -472,6 +486,7 @@ class NARC_PT_render_settings(bpy.types.Panel):
         col.prop(props, "gi_intensity", text=tr("prop.gi_intensity", scene))
         col.prop(props, "exposure", text=tr("prop.exposure", scene))
         col.prop(props, "viewport_scale", text=tr("prop.viewport_scale", scene), slider=True)
+        col.prop(props, "adaptive_motion", text=tr("prop.adaptive_motion", scene))
         col.prop(props, "taa_samples", text=tr("prop.taa_samples", scene))
         col.prop(props, "f12_samples", text=tr("prop.f12_samples", scene))
         col.prop(props, "bake_spp", text=tr("prop.bake_spp", scene))

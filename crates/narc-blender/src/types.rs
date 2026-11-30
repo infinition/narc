@@ -73,16 +73,17 @@ pub struct BvhTriGpu {
     pub emissive_metal: [f32; 4],
 }
 
-/// 48-byte indexed vertex (position + UV + normal + tangent).
+/// 64-byte indexed vertex (position + UV + normal + tangent + linear vertex color).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct BlenderVertexGpu {
     pub pos_u: [f32; 4],
     pub normal_v: [f32; 4],
     pub tangent: [f32; 4],
+    pub color: [f32; 4],
 }
 
-/// 80-byte per-instance GPU transform + material ID (true GPU instancing for Blender objects).
+/// 80-byte per-instance GPU transform + material ID + packed object color.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct BlenderInstanceGpu {
@@ -90,11 +91,11 @@ pub struct BlenderInstanceGpu {
     pub model_c1: [f32; 4],
     pub model_c2: [f32; 4],
     pub model_c3: [f32; 4],
-    /// [mat_id, pad, pad, pad]
+    /// [mat_id, packed_obj_color_rgba8, pad, pad]
     pub meta_ids: [u32; 4],
 }
 
-/// 80-byte GPU material record supporting Principled BSDF + image textures + SSS + alpha cutout.
+/// 80-byte GPU material record supporting Principled BSDF + image textures + vertex colors + SSS + alpha cutout.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MaterialGpu {
@@ -104,7 +105,7 @@ pub struct MaterialGpu {
     pub pbr_params: [f32; 4],
     /// [albedo_tex, normal_tex, roughness_tex, metallic_tex] (-1 = none)
     pub tex_ids0: [i32; 4],
-    /// [emission_tex, alpha_tex, sss_weight_u32_bits_unused, pad] -> actually store sss in emission_pad.w!
+    /// [emission_tex, alpha_tex, use_vcolor, use_obj_color]
     pub tex_ids1: [i32; 4],
 }
 
@@ -138,6 +139,8 @@ pub struct NarcMaterialDesc {
     pub metallic_tex: i32,
     pub emission_tex: i32,
     pub alpha_tex: i32,
+    pub use_vcolor: i32,
+    pub use_obj_color: i32,
 }
 
 impl From<&NarcMaterialDesc> for MaterialGpu {
@@ -157,7 +160,7 @@ impl From<&NarcMaterialDesc> for MaterialGpu {
                 d.alpha_cutoff.clamp(0.0, 0.99),
             ],
             tex_ids0: [d.albedo_tex, d.normal_tex, d.roughness_tex, d.metallic_tex],
-            tex_ids1: [d.emission_tex, d.alpha_tex, 0, 0],
+            tex_ids1: [d.emission_tex, d.alpha_tex, d.use_vcolor, d.use_obj_color],
         }
     }
 }

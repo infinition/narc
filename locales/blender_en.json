@@ -23,6 +23,7 @@
   "prop.f12_samples": "F12 Render Samples",
   "prop.heatmap_gain": "Heatmap Gain",
   "prop.viewport_scale": "Viewport Resolution Scale",
+  "prop.adaptive_motion": "Adaptive Motion Resolution",
   "prop.lang": "UI Language",
   "op.rebake": "Rebake Radiance Cascades (GPU)",
   "op.create_demo": "Create NARC-RC GI Test Scene",

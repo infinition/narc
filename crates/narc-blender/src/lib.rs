@@ -122,6 +122,7 @@ pub unsafe extern "C" fn narc_blender_push_mesh_data(
     positions_ptr: *const f32,
     normals_ptr: *const f32,
     uvs_ptr: *const f32,
+    colors_ptr: *const f32,
     vert_count: u32,
     indices_ptr: *const u32,
     index_count: u32,
@@ -143,9 +144,14 @@ pub unsafe extern "C" fn narc_blender_push_mesh_data(
     } else {
         slice::from_raw_parts(uvs_ptr, vc * 2)
     };
+    let colors = if colors_ptr.is_null() {
+        &[]
+    } else {
+        slice::from_raw_parts(colors_ptr, vc * 4)
+    };
     let indices = slice::from_raw_parts(indices_ptr, ic);
     with_engine(ptr, -1, |eng| {
-        eng.push_mesh_data(positions, normals, uvs, indices)
+        eng.push_mesh_data(positions, normals, uvs, colors, indices)
     })
 }
 
@@ -155,12 +161,17 @@ pub unsafe extern "C" fn narc_blender_push_mesh_instance(
     mesh_id: i32,
     mat_id: u32,
     model_col_major_ptr: *const f32,
+    obj_r: f32,
+    obj_g: f32,
+    obj_b: f32,
 ) {
     if model_col_major_ptr.is_null() {
         return;
     }
     let arr: &[f32; 16] = &*(model_col_major_ptr as *const [f32; 16]);
-    with_engine(ptr, (), |eng| eng.push_mesh_instance(mesh_id, mat_id, arr));
+    with_engine(ptr, (), |eng| {
+        eng.push_mesh_instance(mesh_id, mat_id, arr, [obj_r, obj_g, obj_b])
+    });
 }
 
 #[no_mangle]

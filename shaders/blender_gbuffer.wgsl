@@ -34,14 +34,15 @@ struct VertexInput {
     @location(0) pos_u: vec4<f32>,
     @location(1) normal_v: vec4<f32>,
     @location(2) tangent: vec4<f32>,
+    @location(3) vcolor: vec4<f32>,
 };
 
 struct InstanceInput {
-    @location(3) model_c0: vec4<f32>,
-    @location(4) model_c1: vec4<f32>,
-    @location(5) model_c2: vec4<f32>,
-    @location(6) model_c3: vec4<f32>,
-    @location(7) mat_ids: vec4<u32>,
+    @location(4) model_c0: vec4<f32>,
+    @location(5) model_c1: vec4<f32>,
+    @location(6) model_c2: vec4<f32>,
+    @location(7) model_c3: vec4<f32>,
+    @location(8) mat_ids: vec4<u32>,
 };
 
 struct VertexOutput {
@@ -50,7 +51,9 @@ struct VertexOutput {
     @location(1) world_normal: vec3<f32>,
     @location(2) world_tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
-    @location(4) @interpolate(flat) mat_id: u32,
+    @location(4) vcolor: vec4<f32>,
+    @location(5) obj_color: vec4<f32>,
+    @location(6) @interpolate(flat) mat_id: u32,
 };
 
 @vertex
@@ -69,11 +72,9 @@ fn vs_main(v: VertexInput, inst: InstanceInput) -> VertexOutput {
 
     let world_p4 = model * vec4<f32>(v.pos_u.xyz, 1.0);
     var clip = scene.view_proj * world_p4;
-    // Apply Halton sub-pixel jitter for progressive TAA when stationary or F12 rendering
     clip.x = clip.x + scene.post_params.x * clip.w;
     clip.y = clip.y + scene.post_params.y * clip.w;
 
-    // Handle non-uniform scale cleanly on normals via inverse-squared column lengths
     let sx = max(dot(m3[0], m3[0]), 1e-6);
     let sy = max(dot(m3[1], m3[1]), 1e-6);
     let sz = max(dot(m3[2], m3[2]), 1e-6);
@@ -91,6 +92,8 @@ fn vs_main(v: VertexInput, inst: InstanceInput) -> VertexOutput {
     out.world_normal = world_n;
     out.world_tangent = vec4<f32>(world_t, v.tangent.w);
     out.uv = vec2<f32>(v.pos_u.w, v.normal_v.w);
+    out.vcolor = v.vcolor;
+    out.obj_color = unpack4x8unorm(inst.mat_ids.y);
     out.mat_id = inst.mat_ids.x;
     return out;
 }
@@ -107,9 +110,15 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> GBufferOu
     let mat = materials[in.mat_id];
     let uv = in.uv;
 
-    // Albedo & Alpha (sRGB texture array automatically decodes to linear)
     var albedo = mat.base_color_alpha.rgb;
     var alpha = mat.base_color_alpha.a;
+    if (mat.tex_ids1.z != 0) {
+        albedo = albedo * in.vcolor.rgb;
+        alpha = alpha * in.vcolor.a;
+    }
+    if (mat.tex_ids1.w != 0) {
+        albedo = albedo * in.obj_color.rgb;
+    }
     if (mat.tex_ids0.x >= 0) {
         let s = textureSampleLevel(color_tex_arr, mat_sampler, uv, mat.tex_ids0.x, 0.0);
         albedo = albedo * s.rgb;

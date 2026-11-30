@@ -29,11 +29,15 @@ struct DrawBatch {
     mesh_idx: usize,
     first_instance: u32,
     instance_count: u32,
+    world_aabb_min: Vec3,
+    world_aabb_max: Vec3,
 }
 
 struct StagingMesh {
     verts: Vec<BlenderVertexGpu>,
     indices: Vec<u32>,
+    local_min: Vec3,
+    local_max: Vec3,
     instances: Vec<BlenderInstanceGpu>,
 }
 
@@ -483,6 +487,11 @@ impl BlenderNarcEngine {
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x4,
                 },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
             ],
         };
         let inst_layout = wgpu::VertexBufferLayout {
@@ -491,27 +500,27 @@ impl BlenderNarcEngine {
             attributes: &[
                 wgpu::VertexAttribute {
                     offset: 0,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
                     shader_location: 4,
                     format: wgpu::VertexFormat::Float32x4,
                 },
                 wgpu::VertexAttribute {
-                    offset: 32,
+                    offset: 16,
                     shader_location: 5,
                     format: wgpu::VertexFormat::Float32x4,
                 },
                 wgpu::VertexAttribute {
-                    offset: 48,
+                    offset: 32,
                     shader_location: 6,
                     format: wgpu::VertexFormat::Float32x4,
                 },
                 wgpu::VertexAttribute {
-                    offset: 64,
+                    offset: 48,
                     shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 8,
                     format: wgpu::VertexFormat::Uint32x4,
                 },
             ],
@@ -947,26 +956,42 @@ impl BlenderNarcEngine {
         positions: &[f32],
         normals: &[f32],
         uvs: &[f32],
+        colors: &[f32],
         indices: &[u32],
     ) -> i32 {
         if positions.len() < 9 || indices.len() < 3 {
             return -1;
         }
-        let verts = build_indexed_vertices_with_tangents(positions, normals, uvs, indices);
+        let (verts, local_min, local_max) =
+            build_indexed_vertices_with_tangents(positions, normals, uvs, colors, indices);
         let mesh_id = self.staging_meshes.len() as i32;
         self.staging_meshes.push(StagingMesh {
             verts,
             indices: indices.to_vec(),
+            local_min,
+            local_max,
             instances: Vec::new(),
         });
         mesh_id
     }
 
-    /// Adds a world-space instance of an existing indexed mesh with a material ID.
-    pub fn push_mesh_instance(&mut self, mesh_id: i32, mat_id: u32, model_col_major: &[f32; 16]) {
+    /// Adds a world-space instance of an existing indexed mesh with a material ID and object color.
+    pub fn push_mesh_instance(
+        &mut self,
+        mesh_id: i32,
+        mat_id: u32,
+        model_col_major: &[f32; 16],
+        obj_color: [f32; 3],
+    ) {
         if mesh_id < 0 || (mesh_id as usize) >= self.staging_meshes.len() {
             return;
         }
+        let to_u8 = |v: f32| -> u32 { (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32 };
+        let packed_col = to_u8(obj_color[0])
+            | (to_u8(obj_color[1]) << 8)
+            | (to_u8(obj_color[2]) << 16)
+            | (255u32 << 24);
+
         let inst = BlenderInstanceGpu {
             model_c0: [
                 model_col_major[0],
@@ -992,7 +1017,7 @@ impl BlenderNarcEngine {
                 model_col_major[14],
                 model_col_major[15],
             ],
-            meta_ids: [mat_id, 0, 0, 0],
+            meta_ids: [mat_id, packed_col, 0, 0],
         };
         self.staging_meshes[mesh_id as usize].instances.push(inst);
     }
@@ -1131,11 +1156,26 @@ impl BlenderNarcEngine {
             });
             let first = all_instances.len() as u32;
             let count = sm.instances.len() as u32;
+            let mut batch_min = Vec3::splat(f32::INFINITY);
+            let mut batch_max = Vec3::splat(f32::NEG_INFINITY);
+            for inst in &sm.instances {
+                let model = Mat4::from_cols_array_2d(&[
+                    inst.model_c0,
+                    inst.model_c1,
+                    inst.model_c2,
+                    inst.model_c3,
+                ]);
+                let (wmin, wmax) = transform_aabb(model, sm.local_min, sm.local_max);
+                batch_min = batch_min.min(wmin);
+                batch_max = batch_max.max(wmax);
+            }
             all_instances.extend_from_slice(&sm.instances);
             self.draw_batches.push(DrawBatch {
                 mesh_idx,
                 first_instance: first,
                 instance_count: count,
+                world_aabb_min: batch_min,
+                world_aabb_max: batch_max,
             });
             total_scene_tris += (sm.indices.len() / 3) * sm.instances.len();
         }
@@ -1151,12 +1191,12 @@ impl BlenderNarcEngine {
                 usage: wgpu::BufferUsages::VERTEX,
             });
 
-        // 5. Build size-safe stratified proxy BVH (<= 260,000 triangles for fast GPU bake & soft shadows)
+        // 5. Build size-safe stratified proxy BVH (<= 420,000 triangles for fast GPU bake & soft shadows)
         let tri_stride = std::mem::size_of::<BvhTriGpu>() as u64;
         let node_stride = std::mem::size_of::<BvhNodeGpu>() as u64;
         let max_bvh_tris = ((self.max_storage_bytes / tri_stride) as usize)
             .min((self.max_storage_bytes / (node_stride * 2)) as usize)
-            .min(260_000);
+            .min(420_000);
 
         let step = if total_scene_tris > max_bvh_tris && max_bvh_tris > 0 {
             total_scene_tris.div_ceil(max_bvh_tris)
@@ -1178,6 +1218,7 @@ impl BlenderNarcEngine {
                 ]);
                 let mat_id = (inst.meta_ids[0] as usize).min(self.staging_materials.len() - 1);
                 let mat = self.staging_materials[mat_id];
+                let use_vcol = mat.tex_ids1[2] != 0;
 
                 let mut t = (step - (tri_cursor % step)) % step;
                 while t < tri_len {
@@ -1190,16 +1231,22 @@ impl BlenderNarcEngine {
                         let p2 = model.transform_point3(Vec3::from_slice(&sm.verts[i2].pos_u[..3]));
                         let e1 = p1 - p0;
                         let e2 = p2 - p0;
+                        let mut alb = [
+                            mat.base_color_alpha[0],
+                            mat.base_color_alpha[1],
+                            mat.base_color_alpha[2],
+                        ];
+                        if use_vcol {
+                            let c0 = sm.verts[i0].color;
+                            alb[0] *= c0[0];
+                            alb[1] *= c0[1];
+                            alb[2] *= c0[2];
+                        }
                         bvh_tris_in.push(BvhTriGpu {
                             v0_pad: [p0.x, p0.y, p0.z, 0.0],
                             e1_pad: [e1.x, e1.y, e1.z, 0.0],
                             e2_pad: [e2.x, e2.y, e2.z, 0.0],
-                            albedo_rough: [
-                                mat.base_color_alpha[0],
-                                mat.base_color_alpha[1],
-                                mat.base_color_alpha[2],
-                                mat.pbr_params[0],
-                            ],
+                            albedo_rough: [alb[0], alb[1], alb[2], mat.pbr_params[0]],
                             emissive_metal: [
                                 mat.emission_pad[0],
                                 mat.emission_pad[1],
@@ -1633,10 +1680,15 @@ impl BlenderNarcEngine {
                 occlusion_query_set: None,
             });
             if !self.draw_batches.is_empty() {
+                let vp_mat = Mat4::from_cols_array_2d(&vp);
+                let planes = extract_frustum_planes(vp_mat);
                 rpass.set_pipeline(&self.gbuffer_pipeline);
                 rpass.set_bind_group(0, &self.gbuffer_bg, &[]);
                 rpass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for batch in &self.draw_batches {
+                    if !aabb_in_frustum(&planes, batch.world_aabb_min, batch.world_aabb_max) {
+                        continue;
+                    }
                     let mesh = &self.gpu_meshes[batch.mesh_idx];
                     rpass.set_vertex_buffer(0, mesh.vb.slice(..));
                     rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -1888,6 +1940,55 @@ impl BlenderNarcEngine {
     pub fn stats(&self) -> NarcBlenderStats {
         self.stats
     }
+}
+
+fn transform_aabb(m: Mat4, bmin: Vec3, bmax: Vec3) -> (Vec3, Vec3) {
+    let corners = [
+        Vec3::new(bmin.x, bmin.y, bmin.z),
+        Vec3::new(bmax.x, bmin.y, bmin.z),
+        Vec3::new(bmin.x, bmax.y, bmin.z),
+        Vec3::new(bmax.x, bmax.y, bmin.z),
+        Vec3::new(bmin.x, bmin.y, bmax.z),
+        Vec3::new(bmax.x, bmin.y, bmax.z),
+        Vec3::new(bmin.x, bmax.y, bmax.z),
+        Vec3::new(bmax.x, bmax.y, bmax.z),
+    ];
+    let mut omin = Vec3::splat(f32::INFINITY);
+    let mut omax = Vec3::splat(f32::NEG_INFINITY);
+    for c in corners {
+        let p = m.transform_point3(c);
+        omin = omin.min(p);
+        omax = omax.max(p);
+    }
+    (omin, omax)
+}
+
+/// Extracts 6 Gribb-Hartmann frustum planes for WebGPU/Metal clip space (x,y in [-w,w], z in [0,w]).
+fn extract_frustum_planes(vp: Mat4) -> [[f32; 4]; 6] {
+    let r0 = vp.row(0);
+    let r1 = vp.row(1);
+    let r2 = vp.row(2);
+    let r3 = vp.row(3);
+    [
+        (r3 + r0).to_array(), // left
+        (r3 - r0).to_array(), // right
+        (r3 + r1).to_array(), // bottom
+        (r3 - r1).to_array(), // top
+        r2.to_array(),        // near (z >= 0)
+        (r3 - r2).to_array(), // far  (z <= w)
+    ]
+}
+
+fn aabb_in_frustum(planes: &[[f32; 4]; 6], bmin: Vec3, bmax: Vec3) -> bool {
+    for p in planes {
+        let px = if p[0] >= 0.0 { bmax.x } else { bmin.x };
+        let py = if p[1] >= 0.0 { bmax.y } else { bmin.y };
+        let pz = if p[2] >= 0.0 { bmax.z } else { bmin.z };
+        if p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn create_tex_array(
