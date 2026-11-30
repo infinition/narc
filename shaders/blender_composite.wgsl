@@ -23,36 +23,20 @@ struct BlenderLight {
     spot_params: vec4<f32>,
 };
 
-struct BvhNode {
-    aabb_min: vec3<f32>,
-    left_or_first: u32,
-    aabb_max: vec3<f32>,
-    tri_count: u32,
-};
-
-struct BvhTri {
-    v0_pad: vec4<f32>,
-    e1_pad: vec4<f32>,
-    e2_pad: vec4<f32>,
-    albedo_rough: vec4<f32>,
-    emissive_metal: vec4<f32>,
-};
-
 @group(0) @binding(0) var<uniform> scene: BlenderSceneUniforms;
-@group(0) @binding(1) var<storage, read> bvh_nodes: array<BvhNode>;
-@group(0) @binding(2) var<storage, read> bvh_tris: array<BvhTri>;
-@group(0) @binding(3) var<storage, read> lights: array<BlenderLight>;
-@group(0) @binding(4) var gb_pos_rough: texture_2d<f32>;
-@group(0) @binding(5) var gb_normal_metal: texture_2d<f32>;
-@group(0) @binding(6) var gb_albedo_sss: texture_2d<f32>;
-@group(0) @binding(7) var gb_emission_mask: texture_2d<f32>;
-@group(0) @binding(8) var active_diff_gi: texture_2d<f32>;
-@group(0) @binding(9) var active_glossy_gi: texture_2d<f32>;
-@group(0) @binding(10) var ref_diff_gi: texture_2d<f32>;
-@group(0) @binding(11) var ref_glossy_gi: texture_2d<f32>;
-@group(0) @binding(12) var env_hdri_tex: texture_2d<f32>;
-@group(0) @binding(13) var env_sampler: sampler;
-@group(0) @binding(14) var prev_accum_tex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> lights: array<BlenderLight>;
+@group(0) @binding(2) var gb_pos_rough: texture_2d<f32>;
+@group(0) @binding(3) var gb_normal_metal: texture_2d<f32>;
+@group(0) @binding(4) var gb_albedo_sss: texture_2d<f32>;
+@group(0) @binding(5) var gb_emission_mask: texture_2d<f32>;
+@group(0) @binding(6) var active_diff_gi: texture_2d<f32>;
+@group(0) @binding(7) var active_glossy_gi: texture_2d<f32>;
+@group(0) @binding(8) var ref_diff_gi: texture_2d<f32>;
+@group(0) @binding(9) var ref_glossy_gi: texture_2d<f32>;
+@group(0) @binding(10) var env_hdri_tex: texture_2d<f32>;
+@group(0) @binding(11) var env_sampler: sampler;
+@group(0) @binding(12) var prev_accum_tex: texture_2d<f32>;
+@group(0) @binding(13) var shadows_ao_half_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -75,11 +59,6 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
-
-fn interleaved_noise(pos: vec2<f32>, frame_idx: f32) -> f32 {
-    let p = pos + vec2<f32>(frame_idx * 5.588238, frame_idx * 3.141592);
-    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
-}
 
 fn eval_sky(rd: vec3<f32>) -> vec3<f32> {
     if (scene.flags2.y != 0u) {
@@ -113,7 +92,16 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * p;
 }
 
-/// AgX-inspired neutral filmic tonemapping with clean highlight desaturation.
+/// Karis / Unreal Engine analytical EnvBRDF approximation for accurate metallic & dielectric IBL.
+fn env_brdf_approx(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+
 fn tonemap_agx(color_in: vec3<f32>) -> vec3<f32> {
     let x = max(color_in, vec3<f32>(0.0));
     let m1 = mat3x3<f32>(
@@ -153,165 +141,49 @@ fn inferno_ramp(t: f32) -> vec3<f32> {
     return mix(c3, c4, (x - 0.75) * 4.0);
 }
 
-fn intersect_aabb(ro: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, t_max: f32) -> f32 {
-    let t0 = (bmin - ro) * inv_rd;
-    let t1 = (bmax - ro) * inv_rd;
-    let tmin = min(t0, t1);
-    let tmax = max(t0, t1);
-    let enter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0005));
-    let exit_t = min(min(tmax.x, tmax.y), min(tmax.z, t_max));
-    return select(1e30, enter, exit_t >= enter);
-}
-
-fn trace_bvh_shadow_ray(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> f32 {
-    let node_count = scene.dims.z;
-    if (node_count == 0u) {
-        return 1.0;
-    }
-    let safe_rd = vec3<f32>(
-        select(rd.x, 1e-6, abs(rd.x) < 1e-6),
-        select(rd.y, 1e-6, abs(rd.y) < 1e-6),
-        select(rd.z, 1e-6, abs(rd.z) < 1e-6)
-    );
-    let inv_rd = vec3<f32>(1.0) / safe_rd;
-
-    var stack: array<u32, 32>;
-    var sp: i32 = 0;
-    stack[0] = 0u;
-    sp = 1;
-
-    while (sp > 0) {
-        sp = sp - 1;
-        let idx = stack[sp];
-        if (idx >= node_count) {
-            continue;
-        }
-        let node = bvh_nodes[idx];
-        if (intersect_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, max_dist) >= max_dist) {
-            continue;
-        }
-        if (node.tri_count > 0u) {
-            for (var i: u32 = 0u; i < node.tri_count; i = i + 1u) {
-                let tri = bvh_tris[node.left_or_first + i];
-                let e1 = tri.e1_pad.xyz;
-                let e2 = tri.e2_pad.xyz;
-                let h = cross(rd, e2);
-                let a = dot(e1, h);
-                if (abs(a) < 1e-7) {
-                    continue;
-                }
-                let f = 1.0 / a;
-                let s = ro - tri.v0_pad.xyz;
-                let u = f * dot(s, h);
-                if (u < 0.0 || u > 1.0) {
-                    continue;
-                }
-                let q = cross(s, e1);
-                let v = f * dot(rd, q);
-                if (v < 0.0 || u + v > 1.0) {
-                    continue;
-                }
-                let t = f * dot(e2, q);
-                if (t > 0.005 && t < max_dist) {
-                    return 0.0;
-                }
-            }
-        } else if (sp + 2 <= 32) {
-            let left = node.left_or_first;
-            stack[sp] = left + 1u;
-            sp = sp + 1;
-            stack[sp] = left;
-            sp = sp + 1;
-        }
-    }
-    return 1.0;
-}
-
-/// Multi-ray disc-jittered BVH soft shadow for physically plausible area/point/sun penumbras.
-fn eval_soft_shadow(
-    ro: vec3<f32>,
-    l_dir: vec3<f32>,
-    dist: f32,
-    light_radius: f32,
-    is_sun: bool,
-    px_coord: vec2<f32>,
-) -> f32 {
-    if (scene.flags.z == 0u || scene.dims.z == 0u) {
-        return 1.0;
-    }
-    let samples = clamp(scene.flags2.w, 1u, 4u);
-    let ang_radius = select(clamp(light_radius / max(dist, 0.2), 0.003, 0.14), clamp(light_radius * 0.04, 0.005, 0.06), is_sun);
-    if (samples <= 1u) {
-        if (ang_radius < 0.002) {
-            return trace_bvh_shadow_ray(ro, l_dir, max(dist - 0.04, 0.01));
-        }
-        let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(l_dir.z) < 0.92);
-        let t = normalize(cross(up, l_dir));
-        let b = cross(l_dir, t);
-        let a = interleaved_noise(px_coord, scene.params.y) * TAU;
-        let r = sqrt(interleaved_noise(px_coord + vec2<f32>(17.0, 31.0), scene.params.y)) * ang_radius;
-        let jitter_dir = normalize(l_dir + (t * cos(a) + b * sin(a)) * r);
-        return trace_bvh_shadow_ray(ro, jitter_dir, max(dist - 0.04, 0.01));
-    }
-
-    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(l_dir.z) < 0.92);
-    let t = normalize(cross(up, l_dir));
-    let b = cross(l_dir, t);
-    let base_angle = interleaved_noise(px_coord, scene.params.y) * TAU;
-
-    var vis = 0.0;
-    for (var s: u32 = 0u; s < samples; s = s + 1u) {
-        let a = base_angle + (f32(s) + 0.5) * (TAU / f32(samples));
-        let r = sqrt((f32(s) + 0.5) / f32(samples)) * ang_radius;
-        let jitter_dir = normalize(l_dir + (t * cos(a) + b * sin(a)) * r);
-        vis = vis + trace_bvh_shadow_ray(ro, jitter_dir, max(dist - 0.04, 0.01));
-    }
-    return vis / f32(samples);
-}
-
-/// Screen-space GTAO-style contact ambient occlusion for sub-probe geometric crevices.
-fn eval_screen_space_ao(coord: vec2<i32>, world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
-    if (scene.flags2.z == 0u) {
-        return 1.0;
-    }
+/// 3x3 normal + position joint bilateral upsample of half-res Soft BVH Shadows (rgb) and GTAO (a).
+/// Produces denoised, edge-preserving soft shadows and contact AO even on frame 1 while orbiting!
+fn sample_bilateral_shadows_ao(full_coord: vec2<i32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let half_w = i32((scene.dims.x + 1u) / 2u);
+    let half_h = i32((scene.dims.y + 1u) / 2u);
     let w = i32(scene.dims.x);
     let h = i32(scene.dims.y);
-    let ao_radius = scene.post_params.z;
-    let ao_strength = scene.post_params.w;
-    let angle0 = interleaved_noise(vec2<f32>(coord), scene.params.y) * TAU;
+    let base_hc = full_coord / vec2<i32>(2, 2);
 
-    var occ = 0.0;
-    let dirs = 4u;
-    let max_px_radius = 16.0;
-    for (var i: u32 = 0u; i < dirs; i = i + 1u) {
-        let a = angle0 + f32(i) * (TAU / f32(dirs));
-        let dir2 = vec2<f32>(cos(a), sin(a));
-        for (var step: u32 = 1u; step <= 2u; step = step + 1u) {
-            let rad_px = (f32(step) / 2.0) * max_px_radius;
-            let sc = coord + vec2<i32>(i32(dir2.x * rad_px), i32(dir2.y * rad_px));
-            if (sc.x < 0 || sc.x >= w || sc.y < 0 || sc.y >= h) {
-                continue;
-            }
-            let mask_s = textureLoad(gb_emission_mask, sc, 0).w;
+    var acc = vec4<f32>(0.0);
+    var w_sum = 0.0;
+
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let hc = clamp(base_hc + vec2<i32>(dx, dy), vec2<i32>(0, 0), vec2<i32>(half_w - 1, half_h - 1));
+            let fc = clamp(hc * 2, vec2<i32>(0, 0), vec2<i32>(w - 1, h - 1));
+
+            let mask_s = textureLoad(gb_emission_mask, fc, 0).w;
             if (mask_s < 0.5) {
                 continue;
             }
-            let p_s = textureLoad(gb_pos_rough, sc, 0).xyz;
-            let diff = p_s - world_pos;
-            let dist = length(diff);
-            if (dist > 0.008 && dist < ao_radius) {
-                let cos_h = dot(diff / dist, normal);
-                let falloff = 1.0 - (dist / ao_radius);
-                occ = occ + max(cos_h - 0.12, 0.0) * falloff * falloff;
-            }
+            let p_s = textureLoad(gb_pos_rough, fc, 0).xyz;
+            let n_s = normalize(textureLoad(gb_normal_metal, fc, 0).xyz);
+
+            let spatial_w = select(0.5, 1.0, dx == 0 && dy == 0);
+            let n_w = pow(max(dot(normal, n_s), 0.0), 8.0);
+            let d_plane = abs(dot(p_s - world_pos, normal));
+            let pos_w = exp(-d_plane * 6.0);
+            let wt = spatial_w * n_w * pos_w;
+
+            let val = textureLoad(shadows_ao_half_tex, hc, 0);
+            acc = acc + val * wt;
+            w_sum = w_sum + wt;
         }
     }
-    let ao = 1.0 - clamp((occ / f32(dirs * 2u)) * ao_strength * 2.4, 0.0, 0.85);
-    return ao;
+
+    if (w_sum < 1e-4) {
+        return textureLoad(shadows_ao_half_tex, clamp(base_hc, vec2<i32>(0, 0), vec2<i32>(half_w - 1, half_h - 1)), 0);
+    }
+    return acc / w_sum;
 }
 
 fn shade_surface_linear(
-    coord: vec2<i32>,
     world_pos: vec3<f32>,
     normal: vec3<f32>,
     albedo: vec3<f32>,
@@ -322,24 +194,23 @@ fn shade_surface_linear(
     diff_gi: vec3<f32>,
     glossy_gi: vec3<f32>,
     demodulate: bool,
-    ssao: f32,
+    shadows_ao: vec4<f32>,
 ) -> vec3<f32> {
     let v = normalize(scene.camera_pos_exposure.xyz - world_pos);
     let n_dot_v = max(dot(normal, v), 1e-4);
 
     let eff_albedo = select(vec3<f32>(0.65, 0.65, 0.65), albedo, demodulate);
     let f0 = mix(vec3<f32>(0.04), eff_albedo, metallic);
-    let f_env = fresnel_schlick(n_dot_v, f0);
-    let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+    let env_spec_brdf = env_brdf_approx(f0, roughness, n_dot_v);
+    let kd_env = (vec3<f32>(1.0) - env_spec_brdf) * (1.0 - metallic);
 
-    // Demodulated indirect GI + glossy cascade reflection + contact SSAO
+    let ssao = shadows_ao.a;
     let rough_mix = clamp(roughness * roughness, 0.0, 1.0);
     let spec_env = mix(glossy_gi, diff_gi, rough_mix);
-    let indirect = (kd_env * eff_albedo * diff_gi + f_env * spec_env * (1.0 - 0.45 * roughness)) * ssao;
+    let indirect = (kd_env * eff_albedo * diff_gi + env_spec_brdf * spec_env) * ssao;
 
-    // Dynamic Control Variate direct pass with multi-ray soft BVH shadows + SSS wrap
+    // Dynamic Control Variate direct pass at FULL resolution using bilaterally upsampled soft BVH shadows
     let light_count = u32(scene.bounds_min_lights.w);
-    let shadow_ro = world_pos + normal * 0.018;
     var direct = vec3<f32>(0.0);
 
     for (var li: u32 = 0u; li < light_count; li = li + 1u) {
@@ -347,17 +218,15 @@ fn shade_surface_linear(
         let kind = u32(lt.pos_kind.w + 0.5);
         let is_sun = kind == 1u;
         var l_dir = vec3<f32>(0.0, 0.0, 1.0);
-        var dist = 100.0;
         var atten = 1.0;
 
         if (is_sun) {
             l_dir = normalize(-lt.dir_radius.xyz);
-            dist = 200.0;
             atten = lt.color_power.w;
         } else {
             let to_l = lt.pos_kind.xyz - world_pos;
             let d2 = max(dot(to_l, to_l), 0.04);
-            dist = sqrt(d2);
+            let dist = sqrt(d2);
             l_dir = to_l / dist;
             atten = lt.color_power.w / (4.0 * PI * d2);
             if (kind == 3u) {
@@ -371,7 +240,14 @@ fn shade_surface_linear(
         let wrap_ndotl = max((raw_ndotl + 0.45 * sss_weight) / (1.0 + 0.45 * sss_weight), 0.0);
 
         if ((n_dot_l > 0.001 || (sss_weight > 0.01 && wrap_ndotl > 0.001)) && atten > 1e-4) {
-            let vis = eval_soft_shadow(shadow_ro, l_dir, dist, lt.dir_radius.w, is_sun, vec2<f32>(coord));
+            var vis = 1.0;
+            if (li == 0u) {
+                vis = shadows_ao.x;
+            } else if (li == 1u) {
+                vis = shadows_ao.y;
+            } else if (li == 2u) {
+                vis = shadows_ao.z;
+            }
             if (vis > 0.001) {
                 let h = normalize(v + l_dir);
                 let n_dot_h = max(dot(normal, h), 0.0);
@@ -434,10 +310,10 @@ fn fs_main(in: VsOut) -> CompositeOut {
 
         let world_pos = pos_r.xyz;
         let normal = normalize(n_m.xyz);
-        let ssao = eval_screen_space_ao(coord, world_pos, normal);
+        let shadows_ao = sample_bilateral_shadows_ao(coord, world_pos, normal);
 
         if (render_mode == 2u && !split_enabled) {
-            linear_now = diff_gi * ssao;
+            linear_now = diff_gi * shadows_ao.a;
         } else if (split_enabled) {
             let split_px = scene.sky_zenith.w * f32(scene.dims.x);
             if (abs(in.clip_pos.x - split_px) < 1.5) {
@@ -450,28 +326,28 @@ fn fs_main(in: VsOut) -> CompositeOut {
             let d_gi = select(diff_gi, textureLoad(ref_diff_gi, coord, 0).rgb, use_ref);
             let g_gi = select(glossy_gi, textureLoad(ref_glossy_gi, coord, 0).rgb, use_ref);
             linear_now = shade_surface_linear(
-                coord, world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
-                emis_mask.rgb, d_gi, g_gi, demodulate, ssao
+                world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
+                emis_mask.rgb, d_gi, g_gi, demodulate, shadows_ao
             );
         } else if (render_mode == 3u) {
             is_heatmap = true;
             let active_lin = shade_surface_linear(
-                coord, world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
-                emis_mask.rgb, diff_gi, glossy_gi, demodulate, ssao
+                world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
+                emis_mask.rgb, diff_gi, glossy_gi, demodulate, shadows_ao
             );
             let ref_lin = shade_surface_linear(
-                coord, world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
+                world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
                 emis_mask.rgb,
                 textureLoad(ref_diff_gi, coord, 0).rgb,
                 textureLoad(ref_glossy_gi, coord, 0).rgb,
-                demodulate, ssao
+                demodulate, shadows_ao
             );
             let err = length(tonemap_agx(ref_lin * exposure) - tonemap_agx(active_lin * exposure)) * scene.params.x;
             linear_now = inferno_ramp(err);
         } else {
             linear_now = shade_surface_linear(
-                coord, world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
-                emis_mask.rgb, diff_gi, glossy_gi, demodulate, ssao
+                world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
+                emis_mask.rgb, diff_gi, glossy_gi, demodulate, shadows_ao
             );
         }
     }

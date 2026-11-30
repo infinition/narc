@@ -479,6 +479,76 @@ def sync_geometry_and_bake(engine_handle, depsgraph, scene, bake_spp: int, gi_in
     engine_handle.commit_scene_and_bake(sky_h, sky_z, sky_str, gi_intensity, bake_spp)
 
 
+def _create_marble_texture_set():
+    """Generates packed procedural veined marble Albedo, Normal, and Roughness Blender Images."""
+    size = 256
+    y, x = np.mgrid[0:size, 0:size].astype(np.float32) / float(size)
+    tau = 2.0 * math.pi
+    warp = 0.25 * np.sin(x * tau * 2.0 + np.cos(y * tau * 3.0)) + 0.14 * np.cos(y * tau * 4.0 - x * tau * 2.0)
+    vein1 = np.power(1.0 - np.abs(np.sin((x * 3.0 + y * 2.0 + warp) * tau)), 5.0)
+    vein2 = np.power(1.0 - np.abs(np.sin((x * 5.0 - y * 3.0 - warp * 1.4) * tau)), 7.0)
+    grain = 0.5 + 0.5 * np.sin(x * tau * 16.0) * np.cos(y * tau * 16.0)
+
+    # Tileable carved architectural grooves
+    groove_y = np.where((np.mod(y * 4.0, 1.0) < 0.03) | (np.mod(y * 4.0, 1.0) > 0.97), 1.0, 0.0)
+    groove_x = np.where((np.mod(x * 4.0, 1.0) < 0.02) | (np.mod(x * 4.0, 1.0) > 0.98), 0.7, 0.0)
+    groove = np.maximum(groove_y, groove_x)
+
+    r = np.clip(0.84 - 0.52 * vein1 - 0.16 * vein2 - 0.35 * groove + 0.04 * grain, 0.08, 0.96)
+    g = np.clip(0.80 - 0.50 * vein1 - 0.26 * vein2 - 0.34 * groove + 0.03 * grain, 0.08, 0.95)
+    b = np.clip(0.75 - 0.46 * vein1 - 0.38 * vein2 - 0.32 * groove + 0.03 * grain, 0.08, 0.94)
+    a = np.ones_like(r)
+
+    height = 0.7 - 0.14 * vein1 - 0.08 * vein2 - 0.32 * groove + 0.04 * grain
+    dx = (np.roll(height, -1, axis=1) - np.roll(height, 1, axis=1)) * 4.5
+    dy = (np.roll(height, -1, axis=0) - np.roll(height, 1, axis=0)) * 4.5
+    nx = -dx
+    ny = -dy
+    nz = np.ones_like(dx)
+    nlen = np.sqrt(nx * nx + ny * ny + nz * nz)
+    nx = nx / nlen * 0.5 + 0.5
+    ny = ny / nlen * 0.5 + 0.5
+    nz = nz / nlen * 0.5 + 0.5
+
+    rough = np.clip(0.18 + 0.28 * vein1 + 0.45 * groove + 0.06 * grain, 0.10, 0.90)
+
+    def make_img(name, ch0, ch1, ch2, ch3, colorspace):
+        img = bpy.data.images.new(name, width=size, height=size, alpha=True)
+        img.colorspace_settings.name = colorspace
+        rgba = np.stack([ch0, ch1, ch2, ch3], axis=-1).astype(np.float32)
+        img.pixels.foreach_set(rgba.ravel())
+        img.pack()
+        return img
+
+    alb_img = make_img("NARC_Marble_Albedo", r, g, b, a, "sRGB")
+    nrm_img = make_img("NARC_Marble_Normal", nx, ny, nz, a, "Non-Color")
+    rgh_img = make_img("NARC_Marble_Roughness", rough, rough, rough, a, "Non-Color")
+    return alb_img, nrm_img, rgh_img
+
+
+def _make_textured_marble_mat(name, alb_img, nrm_img, rgh_img, normal_strength=0.85):
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+
+    tex_alb = nt.nodes.new("ShaderNodeTexImage")
+    tex_alb.image = alb_img
+    nt.links.new(tex_alb.outputs["Color"], bsdf.inputs["Base Color"])
+
+    tex_rgh = nt.nodes.new("ShaderNodeTexImage")
+    tex_rgh.image = rgh_img
+    nt.links.new(tex_rgh.outputs["Color"], bsdf.inputs["Roughness"])
+
+    tex_nrm = nt.nodes.new("ShaderNodeTexImage")
+    tex_nrm.image = nrm_img
+    nrm_map = nt.nodes.new("ShaderNodeNormalMap")
+    nrm_map.inputs["Strength"].default_value = normal_strength
+    nt.links.new(tex_nrm.outputs["Color"], nrm_map.inputs["Color"])
+    nt.links.new(nrm_map.outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
+
+
 def _make_principled_mat(
     name, base_color, roughness=0.45, metallic=0.0, sss=0.0, emission=None, emission_strength=0.0
 ):
@@ -522,9 +592,10 @@ def create_narc_test_scene(context):
             n.inputs["Color"].default_value = (0.14, 0.18, 0.28, 1.0)
             n.inputs["Strength"].default_value = 0.6
 
-    mat_floor = _make_principled_mat("NARC_Floor", (0.58, 0.56, 0.53), roughness=0.22)
-    mat_marble = _make_principled_mat("NARC_Marble", (0.82, 0.79, 0.74), roughness=0.28)
-    mat_jade_sss = _make_principled_mat("NARC_WarmMarbleSSS", (0.84, 0.74, 0.66), roughness=0.32, sss=0.45)
+    alb_img, nrm_img, rgh_img = _create_marble_texture_set()
+    mat_floor = _make_textured_marble_mat("NARC_Floor_Marble", alb_img, nrm_img, rgh_img, normal_strength=0.65)
+    mat_marble = _make_textured_marble_mat("NARC_Column_Marble", alb_img, nrm_img, rgh_img, normal_strength=0.95)
+    mat_jade_sss = _make_principled_mat("NARC_WarmMarbleSSS", (0.86, 0.74, 0.65), roughness=0.30, sss=0.50)
     mat_terracotta = _make_principled_mat("NARC_WarmWall", (0.78, 0.24, 0.14), roughness=0.72)
     mat_cobalt = _make_principled_mat("NARC_CoolWall", (0.16, 0.36, 0.78), roughness=0.72)
     mat_back = _make_principled_mat("NARC_BackWall", (0.76, 0.74, 0.70), roughness=0.68)

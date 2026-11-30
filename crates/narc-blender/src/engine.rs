@@ -49,6 +49,7 @@ struct ViewportTargets {
     active_glossy_view: wgpu::TextureView,
     ref_diff_view: wgpu::TextureView,
     ref_glossy_view: wgpu::TextureView,
+    shadows_ao_half_view: wgpu::TextureView,
     accum_tex: wgpu::Texture,
     accum_view: wgpu::TextureView,
     prev_accum_tex: wgpu::Texture,
@@ -102,6 +103,22 @@ impl ViewportTargets {
         let (t7, ref_diff_view) = make("bl_ref_diff", wgpu::TextureFormat::Rgba16Float, gi);
         let (t8, ref_glossy_view) = make("bl_ref_gloss", wgpu::TextureFormat::Rgba16Float, gi);
 
+        let half_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bl_shadows_ao_half"),
+            size: wgpu::Extent3d {
+                width: w.div_ceil(2),
+                height: h.div_ceil(2),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: gi,
+            view_formats: &[],
+        });
+        let shadows_ao_half_view = half_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let (accum_tex, accum_view) = make(
             "bl_accum_hdr",
             wgpu::TextureFormat::Rgba16Float,
@@ -140,6 +157,7 @@ impl ViewportTargets {
             active_glossy_view,
             ref_diff_view,
             ref_glossy_view,
+            shadows_ao_half_view,
             accum_tex,
             accum_view,
             prev_accum_tex,
@@ -148,7 +166,7 @@ impl ViewportTargets {
             color_view,
             readback_buf,
             padded_bytes_per_row,
-            _textures: vec![t0, t1, t2, t3, t4, t5, t6, t7, t8],
+            _textures: vec![t0, t1, t2, t3, t4, t5, t6, t7, t8, half_tex],
         }
     }
 }
@@ -210,10 +228,12 @@ pub struct BlenderNarcEngine {
     mat_sampler: wgpu::Sampler,
 
     // GPU-resident FP16 3D Radiance Cascades textures
+    _c0_raw_tex: wgpu::Texture,
     _c0_tex: wgpu::Texture,
     _c1_tex: wgpu::Texture,
     _c2_tex: wgpu::Texture,
     _dummy_3d: wgpu::Texture,
+    c0_raw_view: wgpu::TextureView,
     c0_view: wgpu::TextureView,
     c1_view: wgpu::TextureView,
     c2_view: wgpu::TextureView,
@@ -226,12 +246,18 @@ pub struct BlenderNarcEngine {
     gbuffer_bg: wgpu::BindGroup,
 
     bake_c0_pipeline: wgpu::ComputePipeline,
+    smooth_c0_pipeline: wgpu::ComputePipeline,
     bake_c1_pipeline: wgpu::ComputePipeline,
     bake_c2_pipeline: wgpu::ComputePipeline,
     bake_bgl: wgpu::BindGroupLayout,
     bake_bg_c0: wgpu::BindGroup,
+    smooth_bg_c0: wgpu::BindGroup,
     bake_bg_c1: wgpu::BindGroup,
     bake_bg_c2: wgpu::BindGroup,
+
+    shadows_ao_pipeline: wgpu::ComputePipeline,
+    shadows_ao_bgl: wgpu::BindGroupLayout,
+    shadows_ao_bg: wgpu::BindGroup,
 
     cascades_pipeline: wgpu::ComputePipeline,
     reference_pipeline: wgpu::ComputePipeline,
@@ -292,17 +318,17 @@ impl BlenderNarcEngine {
             let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("bl_timestamps"),
                 ty: wgpu::QueryType::Timestamp,
-                count: 6,
+                count: 8,
             });
             let res = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("bl_ts_resolve"),
-                size: 48,
+                size: 64,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let rb = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("bl_ts_readback"),
-                size: 48,
+                size: 64,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -372,7 +398,8 @@ impl BlenderNarcEngine {
             ..Default::default()
         });
 
-        // GPU-resident FP16 3D textures for Cascades 0, 1, 2
+        // GPU-resident FP16 3D textures for Cascades 0 (raw + smoothed), 1, 2
+        let (c0_raw_tex, c0_raw_view) = create_cascade_3d(&device, "bl_c0_raw_fp16", C0_DIMS);
         let (c0_tex, c0_view) = create_cascade_3d(&device, "bl_c0_fp16", C0_DIMS);
         let (c1_tex, c1_view) = create_cascade_3d(&device, "bl_c1_fp16", C1_DIMS);
         let (c2_tex, c2_view) = create_cascade_3d(&device, "bl_c2_fp16", C2_DIMS);
@@ -412,6 +439,12 @@ impl BlenderNarcEngine {
             label: Some("blender_composite_wgsl"),
             source: wgpu::ShaderSource::Wgsl(
                 include_str!("../../../shaders/blender_composite.wgsl").into(),
+            ),
+        });
+        let shadows_ao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blender_shadows_ao_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../../shaders/blender_shadows_ao.wgsl").into(),
             ),
         });
 
@@ -564,6 +597,14 @@ impl BlenderNarcEngine {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let smooth_c0_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("bl_smooth_c0"),
+            layout: Some(&bake_pl),
+            module: &bake_shader,
+            entry_point: "cs_smooth_c0",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
         let bake_c1_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("bl_bake_c1"),
             layout: Some(&bake_pl),
@@ -623,25 +664,52 @@ impl BlenderNarcEngine {
             cache: None,
         });
 
+        // Half-Res Coherent Soft BVH Shadows + GTAO Compute Pipeline
+        let shadows_ao_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bl_shadows_ao_bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                storage_ro_entry(1, wgpu::ShaderStages::COMPUTE),
+                storage_ro_entry(2, wgpu::ShaderStages::COMPUTE),
+                storage_ro_entry(3, wgpu::ShaderStages::COMPUTE),
+                tex2d_entry(4, wgpu::ShaderStages::COMPUTE),
+                tex2d_entry(5, wgpu::ShaderStages::COMPUTE),
+                tex2d_entry(6, wgpu::ShaderStages::COMPUTE),
+                storage_tex2d_wo_entry(7, wgpu::TextureFormat::Rgba16Float),
+            ],
+        });
+        let shadows_ao_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bl_shadows_ao_pl"),
+            bind_group_layouts: &[&shadows_ao_bgl],
+            push_constant_ranges: &[],
+        });
+        let shadows_ao_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("bl_shadows_ao_pipe"),
+            layout: Some(&shadows_ao_pl),
+            module: &shadows_ao_shader,
+            entry_point: "cs_shadows_ao",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         // Composite Pipeline (outputs sRGB color + linear HDR accumulation MRT)
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bl_comp_bgl"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 storage_ro_entry(1, wgpu::ShaderStages::FRAGMENT),
-                storage_ro_entry(2, wgpu::ShaderStages::FRAGMENT),
-                storage_ro_entry(3, wgpu::ShaderStages::FRAGMENT),
+                tex2d_entry(2, wgpu::ShaderStages::FRAGMENT),
+                tex2d_entry(3, wgpu::ShaderStages::FRAGMENT),
                 tex2d_entry(4, wgpu::ShaderStages::FRAGMENT),
                 tex2d_entry(5, wgpu::ShaderStages::FRAGMENT),
                 tex2d_entry(6, wgpu::ShaderStages::FRAGMENT),
                 tex2d_entry(7, wgpu::ShaderStages::FRAGMENT),
                 tex2d_entry(8, wgpu::ShaderStages::FRAGMENT),
                 tex2d_entry(9, wgpu::ShaderStages::FRAGMENT),
-                tex2d_entry(10, wgpu::ShaderStages::FRAGMENT),
-                tex2d_entry(11, wgpu::ShaderStages::FRAGMENT),
-                tex2d_filterable_entry(12, wgpu::ShaderStages::FRAGMENT),
-                sampler_entry(13, wgpu::ShaderStages::FRAGMENT),
-                tex2d_entry(14, wgpu::ShaderStages::FRAGMENT),
+                tex2d_filterable_entry(10, wgpu::ShaderStages::FRAGMENT),
+                sampler_entry(11, wgpu::ShaderStages::FRAGMENT),
+                tex2d_entry(12, wgpu::ShaderStages::FRAGMENT),
+                tex2d_entry(13, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -697,13 +765,14 @@ impl BlenderNarcEngine {
             &data_tex_arr_view,
             &mat_sampler,
         );
-        let (bake_bg_c0, bake_bg_c1, bake_bg_c2) = build_bake_bgs(
+        let (bake_bg_c0, smooth_bg_c0, bake_bg_c1, bake_bg_c2) = build_bake_bgs(
             &device,
             &bake_bgl,
             &scene_uniform_buf,
             &bvh_nodes_buf,
             &bvh_tris_buf,
             &lights_buf,
+            &c0_raw_view,
             &c0_view,
             &c1_view,
             &c2_view,
@@ -711,8 +780,9 @@ impl BlenderNarcEngine {
             &env_hdri_view,
             &cache_sampler,
         );
-        let (rad_bg_active, rad_bg_ref, composite_bg) = build_render_bgs(
+        let (shadows_ao_bg, rad_bg_active, rad_bg_ref, composite_bg) = build_render_bgs(
             &device,
+            &shadows_ao_bgl,
             &radiance_bgl,
             &composite_bgl,
             &scene_uniform_buf,
@@ -770,10 +840,12 @@ impl BlenderNarcEngine {
             env_hdri_view,
             has_hdri: false,
             mat_sampler,
+            _c0_raw_tex: c0_raw_tex,
             _c0_tex: c0_tex,
             _c1_tex: c1_tex,
             _c2_tex: c2_tex,
             _dummy_3d: dummy_3d,
+            c0_raw_view,
             c0_view,
             c1_view,
             c2_view,
@@ -783,12 +855,17 @@ impl BlenderNarcEngine {
             gbuffer_bgl,
             gbuffer_bg,
             bake_c0_pipeline,
+            smooth_c0_pipeline,
             bake_c1_pipeline,
             bake_c2_pipeline,
             bake_bgl,
             bake_bg_c0,
+            smooth_bg_c0,
             bake_bg_c1,
             bake_bg_c2,
+            shadows_ao_pipeline,
+            shadows_ao_bgl,
+            shadows_ao_bg,
             cascades_pipeline,
             reference_pipeline,
             radiance_bgl,
@@ -1230,6 +1307,7 @@ impl BlenderNarcEngine {
                 label: Some("bl_bake_encoder"),
             });
 
+        // Cascade 0 raw bake -> 7-tap 3D intra-tile spatial smooth -> clean Cascade 0
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("bl_bake_c0"),
@@ -1237,6 +1315,19 @@ impl BlenderNarcEngine {
             });
             cpass.set_pipeline(&self.bake_c0_pipeline);
             cpass.set_bind_group(0, &self.bake_bg_c0, &[]);
+            cpass.dispatch_workgroups(
+                (C0_DIMS[0] * C0_DIMS[3]).div_ceil(4),
+                (C0_DIMS[1] * C0_DIMS[3]).div_ceil(4),
+                C0_DIMS[2].div_ceil(4),
+            );
+        }
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bl_smooth_c0"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.smooth_c0_pipeline);
+            cpass.set_bind_group(0, &self.smooth_bg_c0, &[]);
             cpass.dispatch_workgroups(
                 (C0_DIMS[0] * C0_DIMS[3]).div_ceil(4),
                 (C0_DIMS[1] * C0_DIMS[3]).div_ceil(4),
@@ -1285,13 +1376,14 @@ impl BlenderNarcEngine {
             &self.data_tex_arr_view,
             &self.mat_sampler,
         );
-        let (b0, b1, b2) = build_bake_bgs(
+        let (b0, s0, b1, b2) = build_bake_bgs(
             &self.device,
             &self.bake_bgl,
             &self.scene_uniform_buf,
             &self.bvh_nodes_buf,
             &self.bvh_tris_buf,
             &self.lights_buf,
+            &self.c0_raw_view,
             &self.c0_view,
             &self.c1_view,
             &self.c2_view,
@@ -1300,11 +1392,13 @@ impl BlenderNarcEngine {
             &self.cache_sampler,
         );
         self.bake_bg_c0 = b0;
+        self.smooth_bg_c0 = s0;
         self.bake_bg_c1 = b1;
         self.bake_bg_c2 = b2;
 
-        let (ra, rr, comp) = build_render_bgs(
+        let (sao, ra, rr, comp) = build_render_bgs(
             &self.device,
+            &self.shadows_ao_bgl,
             &self.radiance_bgl,
             &self.composite_bgl,
             &self.scene_uniform_buf,
@@ -1318,6 +1412,7 @@ impl BlenderNarcEngine {
             &self.cache_sampler,
             &self.targets,
         );
+        self.shadows_ao_bg = sao;
         self.rad_bg_active = ra;
         self.rad_bg_ref = rr;
         self.composite_bg = comp;
@@ -1551,7 +1646,26 @@ impl BlenderNarcEngine {
             }
         }
 
-        // Pass 2: Indirect GI (FP16 3D Cascades or Reference BVH Path Tracer)
+        // Pass 2: Half-Resolution Coherent Soft BVH Shadows + GTAO Contact AO
+        {
+            let half_wg_x = w.div_ceil(2).div_ceil(8);
+            let half_wg_y = h.div_ceil(2).div_ceil(8);
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bl_shadows_ao_half"),
+                timestamp_writes: self.query_set.as_ref().map(|qs| {
+                    wgpu::ComputePassTimestampWrites {
+                        query_set: qs,
+                        beginning_of_pass_write_index: Some(2),
+                        end_of_pass_write_index: Some(3),
+                    }
+                }),
+            });
+            cpass.set_pipeline(&self.shadows_ao_pipeline);
+            cpass.set_bind_group(0, &self.shadows_ao_bg, &[]);
+            cpass.dispatch_workgroups(half_wg_x, half_wg_y, 1);
+        }
+
+        // Pass 3: Indirect GI (FP16 3D Cascades or Reference BVH Path Tracer)
         let wg_x = w.div_ceil(8);
         let wg_y = h.div_ceil(8);
         let need_both = cfg.split_screen != 0 || cfg.render_mode == 3;
@@ -1562,7 +1676,7 @@ impl BlenderNarcEngine {
                     timestamp_writes: self.query_set.as_ref().map(|qs| {
                         wgpu::ComputePassTimestampWrites {
                             query_set: qs,
-                            beginning_of_pass_write_index: Some(2),
+                            beginning_of_pass_write_index: Some(4),
                             end_of_pass_write_index: None,
                         }
                     }),
@@ -1578,7 +1692,7 @@ impl BlenderNarcEngine {
                         wgpu::ComputePassTimestampWrites {
                             query_set: qs,
                             beginning_of_pass_write_index: None,
-                            end_of_pass_write_index: Some(3),
+                            end_of_pass_write_index: Some(5),
                         }
                     }),
                 });
@@ -1592,8 +1706,8 @@ impl BlenderNarcEngine {
                 timestamp_writes: self.query_set.as_ref().map(|qs| {
                     wgpu::ComputePassTimestampWrites {
                         query_set: qs,
-                        beginning_of_pass_write_index: Some(2),
-                        end_of_pass_write_index: Some(3),
+                        beginning_of_pass_write_index: Some(4),
+                        end_of_pass_write_index: Some(5),
                     }
                 }),
             });
@@ -1606,8 +1720,8 @@ impl BlenderNarcEngine {
                 timestamp_writes: self.query_set.as_ref().map(|qs| {
                     wgpu::ComputePassTimestampWrites {
                         query_set: qs,
-                        beginning_of_pass_write_index: Some(2),
-                        end_of_pass_write_index: Some(3),
+                        beginning_of_pass_write_index: Some(4),
+                        end_of_pass_write_index: Some(5),
                     }
                 }),
             });
@@ -1616,7 +1730,7 @@ impl BlenderNarcEngine {
             cpass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        // Pass 3: Composite + SSAO + Soft BVH Shadows + SSS + AgX + TAA
+        // Pass 4: Composite + Joint Bilateral Upsample + EnvBRDF + SSS + AgX + TAA
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bl_composite"),
@@ -1642,8 +1756,8 @@ impl BlenderNarcEngine {
                 timestamp_writes: self.query_set.as_ref().map(|qs| {
                     wgpu::RenderPassTimestampWrites {
                         query_set: qs,
-                        beginning_of_pass_write_index: Some(4),
-                        end_of_pass_write_index: Some(5),
+                        beginning_of_pass_write_index: Some(6),
+                        end_of_pass_write_index: Some(7),
                     }
                 }),
                 occlusion_query_set: None,
@@ -1679,8 +1793,8 @@ impl BlenderNarcEngine {
             self.query_resolve.as_ref(),
             self.query_readback.as_ref(),
         ) {
-            encoder.resolve_query_set(qs, 0..6, res, 0);
-            encoder.copy_buffer_to_buffer(res, 0, rb, 0, 48);
+            encoder.resolve_query_set(qs, 0..8, res, 0);
+            encoder.copy_buffer_to_buffer(res, 0, rb, 0, 64);
         }
 
         encoder.copy_texture_to_buffer(
@@ -1748,7 +1862,7 @@ impl BlenderNarcEngine {
             if ts_ready.load(Ordering::Acquire) {
                 let data = rb.slice(..).get_mapped_range();
                 let ticks: &[u64] = bytemuck::cast_slice(&data);
-                if ticks.len() >= 6 {
+                if ticks.len() >= 8 {
                     let span = |a: u64, b: u64| -> f64 {
                         if b >= a {
                             ((b - a) as f64) * self.timestamp_period_ns * 1e-6
@@ -1758,7 +1872,8 @@ impl BlenderNarcEngine {
                     };
                     let total = span(ticks[0], ticks[1])
                         + span(ticks[2], ticks[3])
-                        + span(ticks[4], ticks[5]);
+                        + span(ticks[4], ticks[5])
+                        + span(ticks[6], ticks[7]);
                     self.stats.last_frame_ms = total as f32;
                 }
                 drop(data);
@@ -1966,13 +2081,14 @@ fn build_bake_bgs(
     nodes: &wgpu::Buffer,
     tris: &wgpu::Buffer,
     lights: &wgpu::Buffer,
+    c0_raw: &wgpu::TextureView,
     c0: &wgpu::TextureView,
     c1: &wgpu::TextureView,
     c2: &wgpu::TextureView,
     dummy: &wgpu::TextureView,
     hdri: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
-) -> (wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup) {
+) -> (wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup) {
     let make = |label: &str,
                 b0: &wgpu::TextureView,
                 b1: &wgpu::TextureView,
@@ -2022,7 +2138,8 @@ fn build_bake_bgs(
     };
 
     (
-        make("bl_bake_bg_c0", dummy, dummy, c0),
+        make("bl_bake_bg_c0", dummy, dummy, c0_raw),
+        make("bl_smooth_bg_c0", c0_raw, dummy, c0),
         make("bl_bake_bg_c1", c0, dummy, c1),
         make("bl_bake_bg_c2", c0, c1, c2),
     )
@@ -2031,6 +2148,7 @@ fn build_bake_bgs(
 #[allow(clippy::too_many_arguments)]
 fn build_render_bgs(
     device: &wgpu::Device,
+    shadows_ao_bgl: &wgpu::BindGroupLayout,
     rad_bgl: &wgpu::BindGroupLayout,
     comp_bgl: &wgpu::BindGroupLayout,
     ubo: &wgpu::Buffer,
@@ -2043,7 +2161,46 @@ fn build_render_bgs(
     hdri: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     targets: &ViewportTargets,
-) -> (wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup) {
+) -> (wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup) {
+    let shadows_ao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("bl_shadows_ao_bg"),
+        layout: shadows_ao_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubo.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: nodes.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: tris.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: lights.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&targets.pos_rough_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&targets.normal_metal_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&targets.emission_mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&targets.shadows_ao_half_view),
+            },
+        ],
+    });
+
     let make_rad = |label: &str, out_d: &wgpu::TextureView, out_g: &wgpu::TextureView| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
@@ -2130,64 +2287,60 @@ fn build_render_bgs(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: nodes.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: tris.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
                 resource: lights.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
-                binding: 4,
+                binding: 2,
                 resource: wgpu::BindingResource::TextureView(&targets.pos_rough_view),
             },
             wgpu::BindGroupEntry {
-                binding: 5,
+                binding: 3,
                 resource: wgpu::BindingResource::TextureView(&targets.normal_metal_view),
             },
             wgpu::BindGroupEntry {
-                binding: 6,
+                binding: 4,
                 resource: wgpu::BindingResource::TextureView(&targets.albedo_sss_view),
             },
             wgpu::BindGroupEntry {
-                binding: 7,
+                binding: 5,
                 resource: wgpu::BindingResource::TextureView(&targets.emission_mask_view),
             },
             wgpu::BindGroupEntry {
-                binding: 8,
+                binding: 6,
                 resource: wgpu::BindingResource::TextureView(&targets.active_diff_view),
             },
             wgpu::BindGroupEntry {
-                binding: 9,
+                binding: 7,
                 resource: wgpu::BindingResource::TextureView(&targets.active_glossy_view),
             },
             wgpu::BindGroupEntry {
-                binding: 10,
+                binding: 8,
                 resource: wgpu::BindingResource::TextureView(&targets.ref_diff_view),
             },
             wgpu::BindGroupEntry {
-                binding: 11,
+                binding: 9,
                 resource: wgpu::BindingResource::TextureView(&targets.ref_glossy_view),
             },
             wgpu::BindGroupEntry {
-                binding: 12,
+                binding: 10,
                 resource: wgpu::BindingResource::TextureView(hdri),
             },
             wgpu::BindGroupEntry {
-                binding: 13,
+                binding: 11,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
             wgpu::BindGroupEntry {
-                binding: 14,
+                binding: 12,
                 resource: wgpu::BindingResource::TextureView(&targets.prev_accum_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: wgpu::BindingResource::TextureView(&targets.shadows_ao_half_view),
             },
         ],
     });
 
-    (rad_active, rad_ref, comp)
+    (shadows_ao_bg, rad_active, rad_ref, comp)
 }
 
 fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {

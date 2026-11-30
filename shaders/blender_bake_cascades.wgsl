@@ -249,33 +249,35 @@ fn gather_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, base_seed: u32, sp
     let tangent = normalize(cross(up, n));
     let bitangent = cross(n, tangent);
 
-    let ro = world_pos + n * 0.14;
-    let rot_offset = rand01(base_seed) * TAU * 0.15;
+    let ro = world_pos + n * 0.16;
+    // Coherent zero-rotation Fibonacci lattice eliminates probe-to-probe Monte Carlo blotching
     let golden_angle = 2.39996323;
+    let _seed_unused = base_seed;
     var acc = vec3<f32>(0.0);
     var weight_sum = 0.0;
 
     for (var s: u32 = 0u; s < spp; s = s + 1u) {
         let u1 = (f32(s) + 0.5) / f32(spp);
         let r = sqrt(clamp(u1, 0.0, 1.0));
-        let phi = f32(s) * golden_angle + rot_offset;
+        let phi = f32(s) * golden_angle;
         let rd = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) + n * sqrt(max(1.0 - u1, 0.0)));
 
         let hit = trace_bvh(ro, rd, 120.0);
         if (hit.tri_idx == 0xFFFFFFFFu) {
-            acc = acc + eval_sky(rd);
+            acc = acc + min(eval_sky(rd), vec3<f32>(5.0));
             weight_sum = weight_sum + 1.0;
         } else {
             let tri = bvh_tris[hit.tri_idx];
             let geo_n = normalize(cross(tri.e1_pad.xyz, tri.e2_pad.xyz));
-            if (dot(geo_n, rd) > 0.0 && hit.t < 0.45) {
+            if (dot(geo_n, rd) > 0.0 && hit.t < 0.55) {
                 continue;
             }
             let hit_p = ro + rd * hit.t;
             let diffuse_alb = tri.albedo_rough.rgb * (1.0 - tri.emissive_metal.w);
             let direct = eval_direct_at_hit(hit_p, hit.normal, diffuse_alb);
             let ambient_fill = diffuse_alb * eval_sky(hit.normal) * 0.22;
-            acc = acc + tri.emissive_metal.rgb + direct + ambient_fill;
+            let rad = min(tri.emissive_metal.rgb + direct + ambient_fill, vec3<f32>(4.5));
+            acc = acc + rad;
             weight_sum = weight_sum + 1.0;
         }
     }
@@ -388,4 +390,40 @@ fn cs_bake_c2(@builtin(global_invocation_id) gid: vec3<u32>) {
             + diffuse_alb * eval_sky(hit.normal) * 0.22;
     }
     textureStore(out_cascade, vec3<i32>(gid), vec4<f32>(env_rad * scene.bounds_max_bounces.w, 1.0));
+}
+
+/// 7-tap intra-tile 3D spatial filter on Cascade 0 (eliminates probe grid ringing on flat walls).
+@compute @workgroup_size(4, 4, 4)
+fn cs_smooth_c0(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = scene.c0_dims;
+    let tex_w = dims.x * dims.w;
+    let tex_h = dims.y * dims.w;
+    if (gid.x >= tex_w || gid.y >= tex_h || gid.z >= dims.z) {
+        return;
+    }
+    let iu = gid.x / dims.x;
+    let ix = gid.x % dims.x;
+    let iv = gid.y / dims.y;
+    let iy = gid.y % dims.y;
+    let iz = gid.z;
+
+    let bx = iu * dims.x;
+    let by = iv * dims.y;
+    let xm = bx + select(ix - 1u, 0u, ix == 0u);
+    let xp = bx + min(ix + 1u, dims.x - 1u);
+    let ym = by + select(iy - 1u, 0u, iy == 0u);
+    let yp = by + min(iy + 1u, dims.y - 1u);
+    let zm = select(iz - 1u, 0u, iz == 0u);
+    let zp = min(iz + 1u, dims.z - 1u);
+
+    let c_mid = textureLoad(base_c0_tex, vec3<i32>(i32(gid.x), i32(gid.y), i32(iz)), 0).rgb;
+    let c_xm = textureLoad(base_c0_tex, vec3<i32>(i32(xm), i32(gid.y), i32(iz)), 0).rgb;
+    let c_xp = textureLoad(base_c0_tex, vec3<i32>(i32(xp), i32(gid.y), i32(iz)), 0).rgb;
+    let c_ym = textureLoad(base_c0_tex, vec3<i32>(i32(gid.x), i32(ym), i32(iz)), 0).rgb;
+    let c_yp = textureLoad(base_c0_tex, vec3<i32>(i32(gid.x), i32(yp), i32(iz)), 0).rgb;
+    let c_zm = textureLoad(base_c0_tex, vec3<i32>(i32(gid.x), i32(gid.y), i32(zm)), 0).rgb;
+    let c_zp = textureLoad(base_c0_tex, vec3<i32>(i32(gid.x), i32(gid.y), i32(zp)), 0).rgb;
+
+    let smoothed = c_mid * 0.40 + (c_xm + c_xp + c_ym + c_yp + c_zm + c_zp) * 0.10;
+    textureStore(out_cascade, vec3<i32>(gid), vec4<f32>(smoothed, 1.0));
 }

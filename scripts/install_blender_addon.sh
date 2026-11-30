@@ -10,6 +10,7 @@ cargo build --release -p narc-blender --manifest-path "$ROOT_DIR/Cargo.toml"
 
 mkdir -p "$ADDON_SRC/locales"
 cp "$ROOT_DIR/locales/blender_fr.json" "$ROOT_DIR/locales/blender_en.json" "$ADDON_SRC/locales/"
+rm -f "$ADDON_SRC/libnarc_blender.dylib"
 cp "$ROOT_DIR/target/release/libnarc_blender.dylib" "$ADDON_SRC/libnarc_blender.dylib"
 
 mkdir -p "$BLENDER_ADDONS"
