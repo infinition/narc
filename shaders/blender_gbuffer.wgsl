@@ -14,6 +14,7 @@ struct BlenderSceneUniforms {
     c2_dims: vec4<u32>,
     params: vec4<f32>,
     post_params: vec4<f32>,
+    prev_view_proj: mat4x4<f32>,
 };
 
 struct MaterialGpu {
@@ -54,6 +55,7 @@ struct VertexOutput {
     @location(4) vcolor: vec4<f32>,
     @location(5) obj_color: vec4<f32>,
     @location(6) @interpolate(flat) mat_id: u32,
+    @location(7) local_pos: vec3<f32>,
 };
 
 @vertex
@@ -95,6 +97,7 @@ fn vs_main(v: VertexInput, inst: InstanceInput) -> VertexOutput {
     out.vcolor = v.vcolor;
     out.obj_color = unpack4x8unorm(inst.mat_ids.y);
     out.mat_id = inst.mat_ids.x;
+    out.local_pos = v.pos_u.xyz;
     return out;
 }
 
@@ -103,6 +106,8 @@ struct GBufferOutput {
     @location(1) normal_metal: vec4<f32>,
     @location(2) albedo_sss: vec4<f32>,
     @location(3) emission_mask: vec4<f32>,
+    @location(4) local_mat: vec4<f32>,
+    @location(5) uv_depth: vec4<f32>,
 };
 
 @fragment
@@ -164,10 +169,13 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> GBufferOu
         emission = emission * e_tex;
     }
 
+    let cam_dist = length(in.world_pos - scene.camera_pos_exposure.xyz);
     var out: GBufferOutput;
     out.pos_rough = vec4<f32>(in.world_pos, clamp(roughness, 0.04, 0.99));
     out.normal_metal = vec4<f32>(n, clamp(metallic, 0.0, 1.0));
     out.albedo_sss = vec4<f32>(clamp(albedo, vec3<f32>(0.01), vec3<f32>(0.99)), mat.emission_sss.w);
     out.emission_mask = vec4<f32>(max(emission, vec3<f32>(0.0)), 1.0);
+    out.local_mat = vec4<f32>(in.local_pos, bitcast<f32>(in.mat_id));
+    out.uv_depth = vec4<f32>(uv.x, uv.y, cam_dist, 1.0);
     return out;
 }

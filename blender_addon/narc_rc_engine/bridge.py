@@ -185,6 +185,20 @@ class NarcEngineHandle:
         ]
         self.lib.narc_blender_get_stats.restype = None
 
+        self.lib.narc_blender_set_material_graphs.argtypes = [c_vp, c_u8p, c_u32]
+        self.lib.narc_blender_set_material_graphs.restype = None
+
+        self.lib.narc_blender_set_world_graph.argtypes = [c_vp, c_u8p, c_u32]
+        self.lib.narc_blender_set_world_graph.restype = None
+
+        self.lib.narc_blender_readback_hdr_passes.argtypes = [
+            c_vp, c_fp, c_u32, c_fp, c_u32, c_fp, c_u32
+        ]
+        self.lib.narc_blender_readback_hdr_passes.restype = None
+
+        self.lib.narc_blender_export_bundle.argtypes = [c_vp, c_u8p, c_u32]
+        self.lib.narc_blender_export_bundle.restype = c_i32
+
     def destroy(self):
         if self.ptr:
             self.lib.narc_blender_destroy(self.ptr)
@@ -333,3 +347,50 @@ class NarcEngineHandle:
         stats = NarcBlenderStats()
         self.lib.narc_blender_get_stats(self.ptr, ctypes.byref(stats))
         return stats
+
+    def set_material_graphs(self, json_str: str):
+        if not json_str:
+            self.lib.narc_blender_set_material_graphs(self.ptr, None, 0)
+            return
+        raw = json_str.encode("utf-8")
+        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        self.lib.narc_blender_set_material_graphs(self.ptr, buf, len(raw))
+
+    def set_world_graph(self, json_str: str):
+        if not json_str:
+            self.lib.narc_blender_set_world_graph(self.ptr, None, 0)
+            return
+        raw = json_str.encode("utf-8")
+        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        self.lib.narc_blender_set_world_graph(self.ptr, buf, len(raw))
+
+    def readback_hdr_passes(
+        self, hdr_rgba32f: np.ndarray, depth_f32: np.ndarray = None, normal_rgb32f: np.ndarray = None
+    ):
+        hdr_c = np.ascontiguousarray(hdr_rgba32f, dtype=np.float32)
+        d_ptr = ctypes.POINTER(ctypes.c_float)()
+        d_len = 0
+        if depth_f32 is not None:
+            d_ptr = depth_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            d_len = int(depth_f32.size)
+        n_ptr = ctypes.POINTER(ctypes.c_float)()
+        n_len = 0
+        if normal_rgb32f is not None:
+            n_ptr = normal_rgb32f.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            n_len = int(normal_rgb32f.size)
+        self.lib.narc_blender_readback_hdr_passes(
+            self.ptr,
+            hdr_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            int(hdr_c.size),
+            d_ptr,
+            d_len,
+            n_ptr,
+            n_len,
+        )
+        if hdr_c is not hdr_rgba32f:
+            hdr_rgba32f[...] = hdr_c
+
+    def export_bundle(self, dir_path: str) -> bool:
+        raw = dir_path.encode("utf-8")
+        buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        return int(self.lib.narc_blender_export_bundle(self.ptr, buf, len(raw))) == 0

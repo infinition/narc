@@ -43,6 +43,8 @@ pub struct BlenderSceneUniformsGpu {
     pub params: [f32; 4],
     /// [jitter_ndc_x, jitter_ndc_y, ao_radius, ao_strength]
     pub post_params: [f32; 4],
+    /// Previous frame view-projection matrix for motion-vector temporal reprojection.
+    pub prev_view_proj: [[f32; 4]; 4],
 }
 
 #[repr(C)]

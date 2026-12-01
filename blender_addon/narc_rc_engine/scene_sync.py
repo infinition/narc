@@ -1,4 +1,5 @@
 import ctypes
+import json
 import math
 import os
 import bpy
@@ -6,6 +7,7 @@ import numpy as np
 from mathutils import Vector
 
 from .bridge import NarcMaterialDesc
+from .node_graph import serialize_material_graph, serialize_world_graph
 
 
 _NON_ALBEDO_IMG_KEYWORDS = (
@@ -534,6 +536,7 @@ class _MaterialRegistry:
         self.color_tex_cache = {}
         self.data_tex_cache = {}
         self.mat_cache = {}
+        self.compiled_graphs = []
         self.diag_textured = 0
         self.diag_vcolor = 0
         self.diag_solid = 0
@@ -784,6 +787,11 @@ class _MaterialRegistry:
             self.diag_solid += 1
 
         mat_id = self.eng.push_material(desc)
+        if mat is not None:
+            baked_uv_map = uv_attr_name[1] if isinstance(uv_attr_name, tuple) else None
+            graph_ir = serialize_material_graph(mat, mat_id, self, baked_uv_mapping=baked_uv_map)
+            if graph_ir is not None:
+                self.compiled_graphs.append(graph_ir)
         self.mat_cache[key] = (mat_id, vcolor_attr_name, uv_attr_name)
         return mat_id, vcolor_attr_name, uv_attr_name
 
@@ -1363,11 +1371,23 @@ def sync_geometry_and_bake(engine_handle, depsgraph, scene, bake_spp: int, gi_in
     sync_lights(engine_handle, depsgraph)
 
     sky_h, sky_z, sky_str, env_img = extract_world_sky(scene)
+    has_env_img = False
     if env_img is not None:
         hdri = _extract_image_rgba32f(env_img)
         if hdri is not None:
             hw, hh, h_arr = hdri
             engine_handle.set_env_hdri(hw, hh, h_arr)
+            has_env_img = True
+
+    if not has_env_img and scene.world is not None:
+        world_json = serialize_world_graph(scene.world)
+        if world_json:
+            engine_handle.set_world_graph(world_json)
+
+    if mat_reg.compiled_graphs:
+        engine_handle.set_material_graphs(json.dumps({"materials": mat_reg.compiled_graphs}))
+    else:
+        engine_handle.set_material_graphs("")
 
     engine_handle.commit_scene_and_bake(sky_h, sky_z, sky_str, gi_intensity, bake_spp)
 
@@ -1375,8 +1395,8 @@ def sync_geometry_and_bake(engine_handle, depsgraph, scene, bake_spp: int, gi_in
     data_tex_n = sum(1 for v in mat_reg.data_tex_cache.values() if v >= 0)
     print(
         f"[NARC-RC] sync: objs={obj_count}, mats={len(mat_reg.mat_cache)} "
-        f"(tex={mat_reg.diag_textured}, vcol={mat_reg.diag_vcolor}, solid={mat_reg.diag_solid}), "
-        f"color_tex={color_tex_n}, data_tex={data_tex_n}"
+        f"(tex={mat_reg.diag_textured}, vcol={mat_reg.diag_vcolor}, solid={mat_reg.diag_solid}, "
+        f"wgsl={len(mat_reg.compiled_graphs)}), color_tex={color_tex_n}, data_tex={data_tex_n}"
     )
     if mat_reg.diag_failed_imgs:
         print(f"[NARC-RC] failed images: {', '.join(mat_reg.diag_failed_imgs)}")

@@ -220,7 +220,7 @@ def _build_render_config(
     cfg.ao_enabled = 1 if props.ao_enabled else 0
     cfg.ao_strength = float(props.ao_strength)
     cfg.shadow_samples = int(props.shadow_samples)
-    cfg.accum_count = max(1, int(accum_count))
+    cfg.accum_count = max(0, int(accum_count))
     cfg.pad = 0
     return cfg
 
@@ -276,6 +276,9 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
             )
 
         rgba8 = self._ensure_rgba_buf(width, height)
+        hdr_f32 = np.empty((height * width, 4), dtype=np.float32)
+        depth_f32 = np.empty(height * width, dtype=np.float32)
+        normal_f32 = np.empty((height * width, 3), dtype=np.float32)
         total_spp = max(1, int(props.f12_samples))
         with eng.lock:
             sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
@@ -286,22 +289,47 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
                 cfg = _build_render_config(scene, view_mat, proj_mat, self._frame_counter, s)
                 eng.render_rgba8(width, height, cfg, rgba8)
                 self.update_progress(s / total_spp)
+            eng.readback_hdr_passes(hdr_f32.ravel(), depth_f32, normal_f32.ravel())
             eng.accum_count = 0
 
-        srgb_f = rgba8.astype(np.float32) * (1.0 / 255.0)
-        linear_rgb = np.where(
-            srgb_f[:, :, :3] <= 0.04045,
-            srgb_f[:, :, :3] / 12.92,
-            ((srgb_f[:, :, :3] + 0.055) / 1.055) ** 2.4,
-        )
-        out_f = np.empty((height * width, 4), dtype=np.float32)
-        out_f[:, :3] = linear_rgb.reshape((-1, 3))
-        out_f[:, 3] = 1.0
+        # Scale linear HDR by user exposure; Blender's native Color Management (AgX/Filmic) applies once cleanly.
+        exp_val = float(props.exposure)
+        if abs(exp_val - 1.0) > 1e-4:
+            hdr_f32[:, :3] *= exp_val
+        hdr_f32[:, 3] = 1.0
 
         result = self.begin_result(0, 0, width, height)
-        layer = result.layers[0].passes["Combined"]
-        layer.rect.foreach_set(out_f.ravel())
+        layer = result.layers[0]
+        layer.passes["Combined"].rect.foreach_set(hdr_f32.ravel())
+        depth_pass = layer.passes.get("Depth")
+        if depth_pass is not None:
+            depth_pass.rect.foreach_set(depth_f32)
+        mist_pass = layer.passes.get("Mist")
+        if mist_pass is not None:
+            ms = getattr(scene.world, "mist_settings", None) if scene.world else None
+            m_start = float(getattr(ms, "start", 5.0)) if ms else 5.0
+            m_depth = max(float(getattr(ms, "depth", 25.0)) if ms else 25.0, 1e-4)
+            m_falloff = str(getattr(ms, "falloff", "QUADRATIC")) if ms else "QUADRATIC"
+            mist = np.clip((depth_f32 - m_start) / m_depth, 0.0, 1.0)
+            if m_falloff == "QUADRATIC":
+                mist = mist * mist
+            elif m_falloff == "INVERSE_QUADRATIC":
+                mist = np.sqrt(mist)
+            mist_pass.rect.foreach_set(mist.astype(np.float32))
+        norm_pass = layer.passes.get("Normal")
+        if norm_pass is not None:
+            norm_pass.rect.foreach_set(normal_f32.ravel())
         self.end_result(result)
+
+    def update_render_passes(self, scene=None, renderlayer=None):
+        self.register_pass(scene, renderlayer, "Combined", 4, "RGBA", "COLOR")
+        if renderlayer is not None:
+            if getattr(renderlayer, "use_pass_z", False):
+                self.register_pass(scene, renderlayer, "Depth", 1, "Z", "VALUE")
+            if getattr(renderlayer, "use_pass_mist", False):
+                self.register_pass(scene, renderlayer, "Mist", 1, "Z", "VALUE")
+            if getattr(renderlayer, "use_pass_normal", False):
+                self.register_pass(scene, renderlayer, "Normal", 3, "XYZ", "VECTOR")
 
     def view_update(self, context, depsgraph):
         eng = NarcEngineHandle.get()
@@ -378,19 +406,25 @@ class NarcRcRenderEngine(bpy.types.RenderEngine):
                 self._last_cam_sig = cam_sig
 
             max_taa = max(1, int(props.taa_samples))
-            if props.render_mode == "HEATMAP" or (props.adaptive_motion and is_moving):
+            if props.render_mode == "HEATMAP":
                 eng.accum_count = 1
+                cfg_accum = 1
+            elif is_moving:
+                # Signal motion-vector temporal reprojection (0) while camera orbits smoothly
+                eng.accum_count = 0
+                cfg_accum = 0
             else:
                 eng.accum_count = min(eng.accum_count + 1, max_taa)
+                cfg_accum = eng.accum_count
 
             self._frame_counter += 1
             cfg = _build_render_config(
-                scene, rv3d.view_matrix, rv3d.window_matrix, self._frame_counter, eng.accum_count
+                scene, rv3d.view_matrix, rv3d.window_matrix, self._frame_counter, cfg_accum
             )
             rgba8 = self._ensure_rgba_buf(rw, rh)
             eng.render_rgba8(rw, rh, cfg, rgba8)
             stats = eng.get_stats()
-            cur_accum = int(eng.accum_count)
+            cur_accum = max(1, int(eng.accum_count))
         finally:
             eng.lock.release()
 
@@ -450,6 +484,34 @@ class NARC_OT_create_demo_scene(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class NARC_OT_export_bundle(bpy.types.Operator):
+    bl_idname = "narc_rc.export_bundle"
+    bl_label = "Export Portable WGSL / Engine Bundle"
+
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        if not self.directory:
+            return {"CANCELLED"}
+        eng = NarcEngineHandle.get()
+        depsgraph = context.evaluated_depsgraph_get()
+        scene = context.scene
+        props = scene.narc_rc
+        with eng.lock:
+            if not eng.scene_synced:
+                sync_geometry_and_bake(eng, depsgraph, scene, props.bake_spp, props.gi_intensity)
+            ok = eng.export_bundle(bpy.path.abspath(self.directory))
+        if ok:
+            self.report({"INFO"}, tr("msg.export_ok", scene, path=self.directory))
+            return {"FINISHED"}
+        self.report({"ERROR"}, tr("msg.export_fail", scene))
+        return {"CANCELLED"}
+
+
 class NARC_PT_render_settings(bpy.types.Panel):
     bl_label = "NARC-RC Radiance Cascades"
     bl_space_type = "PROPERTIES"
@@ -498,6 +560,7 @@ class NARC_PT_render_settings(bpy.types.Panel):
         layout.label(text=tr("panel.actions_title", scene))
         layout.operator("narc_rc.rebake_cascades", text=tr("op.rebake", scene), icon="FILE_REFRESH")
         layout.operator("narc_rc.create_demo_scene", text=tr("op.create_demo", scene), icon="SCENE_DATA")
+        layout.operator("narc_rc.export_bundle", text=tr("op.export_bundle", scene), icon="EXPORT")
 
         try:
             if NarcEngineHandle._instance is not None:
@@ -545,6 +608,7 @@ _CLASSES = (
     NarcRcRenderEngine,
     NARC_OT_rebake_cascades,
     NARC_OT_create_demo_scene,
+    NARC_OT_export_bundle,
     NARC_PT_render_settings,
 )
 

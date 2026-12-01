@@ -14,6 +14,7 @@ struct BlenderSceneUniforms {
     c2_dims: vec4<u32>,
     params: vec4<f32>,
     post_params: vec4<f32>,
+    prev_view_proj: mat4x4<f32>,
 };
 
 struct BlenderLight {

@@ -1372,7 +1372,10 @@ dependencies = [
  "bytemuck",
  "glam",
  "narc-core",
+ "narc-shader",
  "pollster",
+ "serde",
+ "serde_json",
  "wgpu",
 ]
 
@@ -1400,6 +1403,15 @@ dependencies = [
  "narc-core",
  "pollster",
  "wgpu",
+]
+
+[[package]]
+name = "narc-shader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

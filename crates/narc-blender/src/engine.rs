@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -7,7 +8,10 @@ use std::time::Instant;
 use anyhow::{anyhow, Result};
 use bytemuck::Zeroable;
 use glam::{Mat4, Vec3};
-use narc_core::pack_rgba16f;
+use narc_core::{f16_to_f32, pack_rgba16f};
+use narc_shader::{
+    compile_material_graphs_wgsl, compile_world_bake_wgsl, MaterialGraphSet, WorldGraphIr,
+};
 use wgpu::util::DeviceExt;
 
 use crate::bvh::build_scene_bvh;
@@ -45,9 +49,13 @@ struct ViewportTargets {
     width: u32,
     height: u32,
     pos_rough_view: wgpu::TextureView,
+    normal_metal_tex: wgpu::Texture,
     normal_metal_view: wgpu::TextureView,
     albedo_sss_view: wgpu::TextureView,
     emission_mask_view: wgpu::TextureView,
+    local_mat_view: wgpu::TextureView,
+    uv_depth_tex: wgpu::Texture,
+    uv_depth_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     active_diff_view: wgpu::TextureView,
     active_glossy_view: wgpu::TextureView,
@@ -91,12 +99,18 @@ impl ViewportTargets {
         };
 
         let gb = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let gb_copy = gb | wgpu::TextureUsages::COPY_SRC;
         let gi = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
 
         let (t0, pos_rough_view) = make("bl_gb_pos", wgpu::TextureFormat::Rgba16Float, gb);
-        let (t1, normal_metal_view) = make("bl_gb_norm", wgpu::TextureFormat::Rgba16Float, gb);
+        let (normal_metal_tex, normal_metal_view) =
+            make("bl_gb_norm", wgpu::TextureFormat::Rgba16Float, gb_copy);
         let (t2, albedo_sss_view) = make("bl_gb_alb", wgpu::TextureFormat::Rgba8Unorm, gb);
         let (t3, emission_mask_view) = make("bl_gb_emis", wgpu::TextureFormat::Rgba16Float, gb);
+        let (t_local, local_mat_view) =
+            make("bl_gb_local_mat", wgpu::TextureFormat::Rgba32Float, gb);
+        let (uv_depth_tex, uv_depth_view) =
+            make("bl_gb_uv_depth", wgpu::TextureFormat::Rgba32Float, gb_copy);
         let (t4, depth_view) = make(
             "bl_gb_depth",
             wgpu::TextureFormat::Depth32Float,
@@ -153,9 +167,13 @@ impl ViewportTargets {
             width: w,
             height: h,
             pos_rough_view,
+            normal_metal_tex,
             normal_metal_view,
             albedo_sss_view,
             emission_mask_view,
+            local_mat_view,
+            uv_depth_tex,
+            uv_depth_view,
             depth_view,
             active_diff_view,
             active_glossy_view,
@@ -170,7 +188,7 @@ impl ViewportTargets {
             color_view,
             readback_buf,
             padded_bytes_per_row,
-            _textures: vec![t0, t1, t2, t3, t4, t5, t6, t7, t8, half_tex],
+            _textures: vec![t0, t2, t3, t_local, t4, t5, t6, t7, t8, half_tex],
         }
     }
 }
@@ -205,6 +223,10 @@ pub struct BlenderNarcEngine {
     staging_data_layers: Vec<Vec<u8>>,
     staging_lights: Vec<BlenderLightGpu>,
     staging_hdri: Option<(u32, u32, Vec<u16>)>,
+    staging_material_graphs_json: Option<String>,
+    staging_world_graph_json: Option<String>,
+    last_compiled_materials_wgsl: String,
+    last_compiled_world_wgsl: String,
 
     // GPU scene resources
     gpu_meshes: Vec<GpuMesh>,
@@ -229,6 +251,7 @@ pub struct BlenderNarcEngine {
     _env_hdri_tex: wgpu::Texture,
     env_hdri_view: wgpu::TextureView,
     has_hdri: bool,
+    world_baked_procedural: bool,
     mat_sampler: wgpu::Sampler,
 
     // GPU-resident FP16 3D Radiance Cascades textures
@@ -268,6 +291,7 @@ pub struct BlenderNarcEngine {
     radiance_bgl: wgpu::BindGroupLayout,
 
     composite_pipeline: wgpu::RenderPipeline,
+    composite_pl: wgpu::PipelineLayout,
     composite_bgl: wgpu::BindGroupLayout,
 
     // Viewport-sized targets & bind groups
@@ -275,6 +299,10 @@ pub struct BlenderNarcEngine {
     rad_bg_active: wgpu::BindGroup,
     rad_bg_ref: wgpu::BindGroup,
     composite_bg: wgpu::BindGroup,
+
+    // Temporal motion-vector history
+    prev_view_proj: [[f32; 4]; 4],
+    prev_dims: (u32, u32),
 
     stats: NarcBlenderStats,
 }
@@ -559,6 +587,16 @@ impl BlenderNarcEngine {
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
                 ],
             }),
             primitive: wgpu::PrimitiveState {
@@ -719,6 +757,11 @@ impl BlenderNarcEngine {
                 sampler_entry(11, wgpu::ShaderStages::FRAGMENT),
                 tex2d_entry(12, wgpu::ShaderStages::FRAGMENT),
                 tex2d_entry(13, wgpu::ShaderStages::FRAGMENT),
+                tex2d_entry(14, wgpu::ShaderStages::FRAGMENT),
+                tex2d_entry(15, wgpu::ShaderStages::FRAGMENT),
+                tex2d_array_entry(16, wgpu::ShaderStages::FRAGMENT),
+                tex2d_array_entry(17, wgpu::ShaderStages::FRAGMENT),
+                sampler_entry(18, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -726,42 +769,7 @@ impl BlenderNarcEngine {
             bind_group_layouts: &[&composite_bgl],
             push_constant_ranges: &[],
         });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("bl_comp_pipe"),
-            layout: Some(&composite_pl),
-            vertex: wgpu::VertexState {
-                module: &comp_shader,
-                entry_point: "vs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &comp_shader,
-                entry_point: "fs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[
-                    Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                ],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let composite_pipeline = build_composite_pipeline(&device, &composite_pl, &comp_shader);
 
         let targets = ViewportTargets::new(&device, 640, 480);
 
@@ -803,6 +811,9 @@ impl BlenderNarcEngine {
             &c2_view,
             &env_hdri_view,
             &cache_sampler,
+            &color_tex_arr_view,
+            &data_tex_arr_view,
+            &mat_sampler,
             &targets,
         );
 
@@ -828,6 +839,10 @@ impl BlenderNarcEngine {
             staging_data_layers: Vec::new(),
             staging_lights: Vec::new(),
             staging_hdri: None,
+            staging_material_graphs_json: None,
+            staging_world_graph_json: None,
+            last_compiled_materials_wgsl: String::new(),
+            last_compiled_world_wgsl: String::new(),
             gpu_meshes: Vec::new(),
             draw_batches: Vec::new(),
             instance_buf,
@@ -848,6 +863,7 @@ impl BlenderNarcEngine {
             _env_hdri_tex: env_hdri_tex,
             env_hdri_view,
             has_hdri: false,
+            world_baked_procedural: false,
             mat_sampler,
             _c0_raw_tex: c0_raw_tex,
             _c0_tex: c0_tex,
@@ -879,11 +895,14 @@ impl BlenderNarcEngine {
             reference_pipeline,
             radiance_bgl,
             composite_pipeline,
+            composite_pl,
             composite_bgl,
             targets,
             rad_bg_active,
             rad_bg_ref,
             composite_bg,
+            prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            prev_dims: (0, 0),
             stats,
         })
     }
@@ -894,6 +913,24 @@ impl BlenderNarcEngine {
         self.staging_color_layers.clear();
         self.staging_data_layers.clear();
         self.staging_hdri = None;
+        self.staging_material_graphs_json = None;
+        self.staging_world_graph_json = None;
+    }
+
+    pub fn set_material_graphs_json(&mut self, json: &str) {
+        if json.trim().is_empty() {
+            self.staging_material_graphs_json = None;
+        } else {
+            self.staging_material_graphs_json = Some(json.to_string());
+        }
+    }
+
+    pub fn set_world_graph_json(&mut self, json: &str) {
+        if json.trim().is_empty() {
+            self.staging_world_graph_json = None;
+        } else {
+            self.staging_world_graph_json = Some(json.to_string());
+        }
     }
 
     pub fn push_color_texture(&mut self, width: u32, height: u32, rgba8: &[u8]) -> i32 {
@@ -1106,17 +1143,40 @@ impl BlenderNarcEngine {
         self.stats.texture_count =
             (self.staging_color_layers.len() + self.staging_data_layers.len()) as u32;
 
-        // 3. Upload World HDRI if provided
+        // 3. Upload World HDRI if provided, or bake procedural World shader graph on GPU (< 2 ms)
+        self.world_baked_procedural = false;
+        self.last_compiled_world_wgsl.clear();
         if let Some((hw, hh, ref words)) = self.staging_hdri {
             let (htex, hview) = create_hdri_tex(&self.device, &self.queue, hw, hh, words);
             self._env_hdri_tex = htex;
             self.env_hdri_view = hview;
             self.has_hdri = true;
+        } else if let Some(world_json) = self.staging_world_graph_json.take() {
+            if let Some((htex, hview, wgsl)) = self.bake_procedural_world_hdri(&world_json) {
+                self._env_hdri_tex = htex;
+                self.env_hdri_view = hview;
+                self.has_hdri = true;
+                self.world_baked_procedural = true;
+                self.last_compiled_world_wgsl = wgsl;
+            } else {
+                let (htex, hview) = create_hdri_tex(&self.device, &self.queue, 1, 1, &[0u16; 4]);
+                self._env_hdri_tex = htex;
+                self.env_hdri_view = hview;
+                self.has_hdri = false;
+            }
         } else {
             let (htex, hview) = create_hdri_tex(&self.device, &self.queue, 1, 1, &[0u16; 4]);
             self._env_hdri_tex = htex;
             self.env_hdri_view = hview;
             self.has_hdri = false;
+        }
+
+        // 3b. Dynamically compile custom Blender/portable Shader Node graphs into WGSL pipeline
+        self.last_compiled_materials_wgsl.clear();
+        if let Some(mat_json) = self.staging_material_graphs_json.take() {
+            self.compile_and_apply_material_graphs(&mat_json);
+        } else {
+            self.reset_to_default_composite_pipeline();
         }
 
         // 4. Upload indexed meshes + consolidated instance buffer, and collect stratified BVH triangles
@@ -1312,6 +1372,11 @@ impl BlenderNarcEngine {
         gi_intensity: f32,
         bake_spp: u32,
     ) {
+        let eff_sky_strength = if self.world_baked_procedural {
+            1.0
+        } else {
+            sky_strength
+        };
         let ubo = BlenderSceneUniformsGpu {
             view_proj: [[0.0; 4]; 4],
             inv_view_proj: [[0.0; 4]; 4],
@@ -1328,7 +1393,7 @@ impl BlenderNarcEngine {
                 self.bounds_max.z,
                 gi_intensity,
             ],
-            sky_horizon: [sky_horizon[0], sky_horizon[1], sky_horizon[2], sky_strength],
+            sky_horizon: [sky_horizon[0], sky_horizon[1], sky_horizon[2], eff_sky_strength],
             sky_zenith: [sky_zenith[0], sky_zenith[1], sky_zenith[2], 0.5],
             flags: [0, 1, 1, 0],
             dims: [
@@ -1343,6 +1408,7 @@ impl BlenderNarcEngine {
             c2_dims: C2_DIMS,
             params: [10.0, 0.0, 8.0, bake_spp.clamp(4, 32) as f32],
             post_params: [0.0, 0.0, 0.6, 0.7],
+            prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
         };
         self.queue
             .write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&ubo));
@@ -1457,6 +1523,9 @@ impl BlenderNarcEngine {
             &self.c2_view,
             &self.env_hdri_view,
             &self.cache_sampler,
+            &self.color_tex_arr_view,
+            &self.data_tex_arr_view,
+            &self.mat_sampler,
             &self.targets,
         );
         self.shadows_ao_bg = sao;
@@ -1542,7 +1611,12 @@ impl BlenderNarcEngine {
             ],
         ];
 
-        let accum_count = cfg.accum_count.max(1);
+        let allow_reproj = cfg.accum_count == 0 && self.prev_dims == (w, h);
+        let accum_count = if allow_reproj {
+            0
+        } else {
+            cfg.accum_count.max(1)
+        };
         let (jx, jy) = if accum_count > 1 {
             let idx = (accum_count % 32) + 1;
             (
@@ -1553,9 +1627,14 @@ impl BlenderNarcEngine {
             (0.0, 0.0)
         };
 
-        // Scale AO radius gently to scene size (2.5% of bounding diagonal, clamped to [0.15, 1.8])
+        // Scale AO radius gently to scene size (3.5% of bounding diagonal, clamped to [0.15, 1.8])
         let scene_diag = (self.bounds_max - self.bounds_min).length();
         let ao_radius = (scene_diag * 0.035).clamp(0.15, 1.8);
+        let eff_sky_strength = if self.world_baked_procedural {
+            1.0
+        } else {
+            cfg.sky_strength
+        };
 
         let ubo = BlenderSceneUniformsGpu {
             view_proj: vp,
@@ -1582,7 +1661,7 @@ impl BlenderNarcEngine {
                 cfg.sky_horizon[0],
                 cfg.sky_horizon[1],
                 cfg.sky_horizon[2],
-                cfg.sky_strength,
+                eff_sky_strength,
             ],
             sky_zenith: [
                 cfg.sky_zenith[0],
@@ -1613,6 +1692,7 @@ impl BlenderNarcEngine {
                 cfg.bake_spp.clamp(4, 32) as f32,
             ],
             post_params: [jx, jy, ao_radius, cfg.ao_strength.clamp(0.0, 2.0)],
+            prev_view_proj: self.prev_view_proj,
         };
         self.queue
             .write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&ubo));
@@ -1624,7 +1704,7 @@ impl BlenderNarcEngine {
                 label: Some("bl_frame_encoder"),
             });
 
-        // Pass 1: Indexed + Instanced G-Buffer Rasterization
+        // Pass 1: Indexed + Instanced G-Buffer Rasterization (6 MRT targets)
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bl_gbuffer"),
@@ -1655,6 +1735,22 @@ impl BlenderNarcEngine {
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &self.targets.emission_mask_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.local_mat_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.uv_depth_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -1934,7 +2030,436 @@ impl BlenderNarcEngine {
         } else if !self.timestamps_enabled {
             self.stats.last_frame_ms = (cpu_start.elapsed().as_secs_f64() * 1000.0) as f32;
         }
+        self.prev_view_proj = vp;
+        self.prev_dims = (w, h);
         self.stats.accum_samples = accum_count;
+    }
+
+    /// Reads back the linear scene-referred HDR Combined pass, linear camera Depth pass, and World Normal pass
+    /// from the most recently rendered frame (zero double-tonemap for F12 + Blender Compositor).
+    pub fn readback_hdr_and_aov_passes(
+        &self,
+        out_hdr_rgba32f: &mut [f32],
+        out_depth_f32: Option<&mut [f32]>,
+        out_normal_rgb32f: Option<&mut [f32]>,
+    ) {
+        let w = self.targets.width;
+        let h = self.targets.height;
+        let pix_count = (w as usize) * (h as usize);
+        if out_hdr_rgba32f.len() < pix_count * 4 {
+            return;
+        }
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let hdr_padded = (w * 8).div_ceil(align) * align;
+        let hdr_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bl_hdr_readback"),
+            size: (hdr_padded as u64) * (h as u64),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let depth_padded = (w * 16).div_ceil(align) * align;
+        let depth_buf = out_depth_f32.as_ref().map(|_| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bl_depth_readback"),
+                size: (depth_padded as u64) * (h as u64),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        let norm_padded = (w * 8).div_ceil(align) * align;
+        let norm_buf = out_normal_rgb32f.as_ref().map(|_| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bl_norm_readback"),
+                size: (norm_padded as u64) * (h as u64),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bl_aov_readback_enc"),
+            });
+        let extent = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &self.targets.accum_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &hdr_buf,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(hdr_padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            extent,
+        );
+        if let Some(ref db) = depth_buf {
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &self.targets.uv_depth_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: db,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(depth_padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                extent,
+            );
+        }
+        if let Some(ref nb) = norm_buf {
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &self.targets.normal_metal_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: nb,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(norm_padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                extent,
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        let f_hdr = Arc::new(AtomicBool::new(false));
+        let fh = Arc::clone(&f_hdr);
+        hdr_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            if r.is_ok() {
+                fh.store(true, Ordering::Release);
+            }
+        });
+        let f_depth = Arc::new(AtomicBool::new(false));
+        if let Some(ref db) = depth_buf {
+            let fd = Arc::clone(&f_depth);
+            db.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                if r.is_ok() {
+                    fd.store(true, Ordering::Release);
+                }
+            });
+        }
+        let f_norm = Arc::new(AtomicBool::new(false));
+        if let Some(ref nb) = norm_buf {
+            let fnm = Arc::clone(&f_norm);
+            nb.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                if r.is_ok() {
+                    fnm.store(true, Ordering::Release);
+                }
+            });
+        }
+        self.device.poll(wgpu::Maintain::Wait);
+
+        if f_hdr.load(Ordering::Acquire) {
+            let data = hdr_buf.slice(..).get_mapped_range();
+            let stride = hdr_padded as usize;
+            for y in 0..(h as usize) {
+                let src_y = (h as usize - 1) - y;
+                let row = &data[src_y * stride..src_y * stride + (w as usize) * 8];
+                let words: &[u16] = bytemuck::cast_slice(row);
+                let dst_base = y * (w as usize) * 4;
+                for x in 0..(w as usize) {
+                    let s = x * 4;
+                    let d = dst_base + s;
+                    out_hdr_rgba32f[d] = f16_to_f32(words[s]).max(0.0);
+                    out_hdr_rgba32f[d + 1] = f16_to_f32(words[s + 1]).max(0.0);
+                    out_hdr_rgba32f[d + 2] = f16_to_f32(words[s + 2]).max(0.0);
+                    out_hdr_rgba32f[d + 3] = 1.0;
+                }
+            }
+            drop(data);
+            hdr_buf.unmap();
+        }
+
+        if let (Some(db), Some(out_d)) = (depth_buf, out_depth_f32) {
+            if f_depth.load(Ordering::Acquire) && out_d.len() >= pix_count {
+                let data = db.slice(..).get_mapped_range();
+                let stride = depth_padded as usize;
+                for y in 0..(h as usize) {
+                    let src_y = (h as usize - 1) - y;
+                    let row = &data[src_y * stride..src_y * stride + (w as usize) * 16];
+                    let floats: &[f32] = bytemuck::cast_slice(row);
+                    let dst_base = y * (w as usize);
+                    for x in 0..(w as usize) {
+                        let mask = floats[x * 4 + 3];
+                        out_d[dst_base + x] = if mask > 0.5 { floats[x * 4 + 2] } else { 1e10 };
+                    }
+                }
+                drop(data);
+                db.unmap();
+            }
+        }
+
+        if let (Some(nb), Some(out_n)) = (norm_buf, out_normal_rgb32f) {
+            if f_norm.load(Ordering::Acquire) && out_n.len() >= pix_count * 3 {
+                let data = nb.slice(..).get_mapped_range();
+                let stride = norm_padded as usize;
+                for y in 0..(h as usize) {
+                    let src_y = (h as usize - 1) - y;
+                    let row = &data[src_y * stride..src_y * stride + (w as usize) * 8];
+                    let words: &[u16] = bytemuck::cast_slice(row);
+                    let dst_base = y * (w as usize) * 3;
+                    for x in 0..(w as usize) {
+                        out_n[dst_base + x * 3] = f16_to_f32(words[x * 4]);
+                        out_n[dst_base + x * 3 + 1] = f16_to_f32(words[x * 4 + 1]);
+                        out_n[dst_base + x * 3 + 2] = f16_to_f32(words[x * 4 + 2]);
+                    }
+                }
+                drop(data);
+                nb.unmap();
+            }
+        }
+    }
+
+    fn reset_to_default_composite_pipeline(&mut self) {
+        let base_src = include_str!("../../../shaders/blender_composite.wgsl");
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("bl_comp_default_reset"),
+                source: wgpu::ShaderSource::Wgsl(base_src.into()),
+            });
+        self.composite_pipeline =
+            build_composite_pipeline(&self.device, &self.composite_pl, &module);
+    }
+
+    fn compile_and_apply_material_graphs(&mut self, json: &str) {
+        let parsed: MaterialGraphSet = match serde_json::from_str(json) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[narc-blender] material graph JSON parse error: {}", err);
+                self.reset_to_default_composite_pipeline();
+                return;
+            }
+        };
+        if parsed.materials.is_empty() {
+            self.reset_to_default_composite_pipeline();
+            return;
+        }
+        let generated = match compile_material_graphs_wgsl(&parsed) {
+            Ok(wgsl) => wgsl,
+            Err(err) => {
+                eprintln!("[narc-blender] material graph WGSL codegen error: {}", err);
+                self.reset_to_default_composite_pipeline();
+                return;
+            }
+        };
+
+        let base_src = include_str!("../../../shaders/blender_composite.wgsl");
+        let begin_tag = "// @NARC_CUSTOM_MATERIALS_BEGIN";
+        let end_tag = "// @NARC_CUSTOM_MATERIALS_END";
+        let (Some(b_idx), Some(e_idx)) = (base_src.find(begin_tag), base_src.find(end_tag)) else {
+            self.reset_to_default_composite_pipeline();
+            return;
+        };
+        let mut full_wgsl = String::with_capacity(base_src.len() + generated.len());
+        full_wgsl.push_str(&base_src[..b_idx]);
+        full_wgsl.push_str(&generated);
+        full_wgsl.push_str(&base_src[e_idx + end_tag.len()..]);
+
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("bl_comp_custom_mats"),
+                source: wgpu::ShaderSource::Wgsl(full_wgsl.clone().into()),
+            });
+        let pipe = build_composite_pipeline(&self.device, &self.composite_pl, &module);
+        let err = pollster::block_on(self.device.pop_error_scope());
+        if let Some(val_err) = err {
+            eprintln!(
+                "[narc-blender] custom material WGSL validation error (falling back to PBR): {}",
+                val_err
+            );
+            self.reset_to_default_composite_pipeline();
+        } else {
+            self.composite_pipeline = pipe;
+            self.last_compiled_materials_wgsl = generated;
+            eprintln!(
+                "[narc-blender] compiled {} custom WGSL material shader(s) on Metal",
+                parsed.materials.len()
+            );
+        }
+    }
+
+    fn bake_procedural_world_hdri(
+        &self,
+        json: &str,
+    ) -> Option<(wgpu::Texture, wgpu::TextureView, String)> {
+        let parsed: WorldGraphIr = match serde_json::from_str(json) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[narc-blender] world graph JSON parse error: {}", err);
+                return None;
+            }
+        };
+        let wgsl = match compile_world_bake_wgsl(&parsed) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("[narc-blender] world graph WGSL codegen error: {}", err);
+                return None;
+            }
+        };
+
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("bl_world_bake_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.clone().into()),
+            });
+        let bgl = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("bl_world_bake_bgl"),
+                entries: &[storage_tex2d_wo_entry(0, wgpu::TextureFormat::Rgba16Float)],
+            });
+        let pl = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("bl_world_bake_pl"),
+                bind_group_layouts: &[&bgl],
+                push_constant_ranges: &[],
+            });
+        let pipe = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("bl_world_bake_pipe"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: "cs_bake_world",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        if let Some(val_err) = pollster::block_on(self.device.pop_error_scope()) {
+            eprintln!("[narc-blender] world WGSL validation error: {}", val_err);
+            return None;
+        }
+
+        let (w, h) = (2048u32, 1024u32);
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bl_env_procedural_hdri"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bl_world_bake_bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bl_world_bake_enc"),
+            });
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bl_world_bake_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&pipe);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        self.queue.submit(Some(enc.finish()));
+        self.device.poll(wgpu::Maintain::Wait);
+        eprintln!("[narc-blender] baked procedural 2048x1024 FP16 World HDRI on Metal");
+        Some((tex, view, wgsl))
+    }
+
+    /// Exports a portable, engine-agnostic NARC-RC bundle (manifest + WebGPU/Metal WGSL shaders)
+    /// ready to embed in game engines (Bevy/Godot/Unity/C++) or WebGPU web runtimes.
+    pub fn export_portable_bundle(&self, dir_path: &str) -> Result<()> {
+        let dir = Path::new(dir_path);
+        std::fs::create_dir_all(dir)?;
+        let manifest = serde_json::json!({
+            "format": "narc-rc-portable-v1",
+            "bounds_min": self.bounds_min.to_array(),
+            "bounds_max": self.bounds_max.to_array(),
+            "cascades": {
+                "c0_dims": C0_DIMS,
+                "c1_dims": C1_DIMS,
+                "c2_dims": C2_DIMS,
+                "vram_mb_fp16": cascades_vram_mb(),
+            },
+            "stats": {
+                "triangles": self.stats.triangle_count,
+                "draw_calls": self.stats.draw_calls,
+                "textures": self.stats.texture_count,
+                "bvh_nodes": self.stats.bvh_node_count,
+                "last_bake_ms": self.stats.last_bake_ms,
+                "last_frame_ms": self.stats.last_frame_ms,
+            },
+            "shaders": {
+                "materials_wgsl": if self.last_compiled_materials_wgsl.is_empty() { None } else { Some("compiled_materials.wgsl") },
+                "world_wgsl": if self.last_compiled_world_wgsl.is_empty() { None } else { Some("compiled_world.wgsl") },
+                "gbuffer_wgsl": "blender_gbuffer.wgsl",
+                "cascades_wgsl": "blender_radiance.wgsl",
+                "composite_wgsl": "blender_composite.wgsl",
+            }
+        });
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+        if !self.last_compiled_materials_wgsl.is_empty() {
+            std::fs::write(
+                dir.join("compiled_materials.wgsl"),
+                &self.last_compiled_materials_wgsl,
+            )?;
+        }
+        if !self.last_compiled_world_wgsl.is_empty() {
+            std::fs::write(dir.join("compiled_world.wgsl"), &self.last_compiled_world_wgsl)?;
+        }
+        std::fs::write(
+            dir.join("blender_gbuffer.wgsl"),
+            include_str!("../../../shaders/blender_gbuffer.wgsl"),
+        )?;
+        std::fs::write(
+            dir.join("blender_radiance.wgsl"),
+            include_str!("../../../shaders/blender_radiance.wgsl"),
+        )?;
+        std::fs::write(
+            dir.join("blender_composite.wgsl"),
+            include_str!("../../../shaders/blender_composite.wgsl"),
+        )?;
+        Ok(())
     }
 
     pub fn stats(&self) -> NarcBlenderStats {
@@ -2261,6 +2786,9 @@ fn build_render_bgs(
     c2: &wgpu::TextureView,
     hdri: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    color_tex_arr: &wgpu::TextureView,
+    data_tex_arr: &wgpu::TextureView,
+    mat_sampler: &wgpu::Sampler,
     targets: &ViewportTargets,
 ) -> (wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup) {
     let shadows_ao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2438,10 +2966,73 @@ fn build_render_bgs(
                 binding: 13,
                 resource: wgpu::BindingResource::TextureView(&targets.shadows_ao_half_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&targets.local_mat_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: wgpu::BindingResource::TextureView(&targets.uv_depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 16,
+                resource: wgpu::BindingResource::TextureView(color_tex_arr),
+            },
+            wgpu::BindGroupEntry {
+                binding: 17,
+                resource: wgpu::BindingResource::TextureView(data_tex_arr),
+            },
+            wgpu::BindGroupEntry {
+                binding: 18,
+                resource: wgpu::BindingResource::Sampler(mat_sampler),
+            },
         ],
     });
 
     (shadows_ao_bg, rad_active, rad_ref, comp)
+}
+
+fn build_composite_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("bl_comp_pipe"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: "vs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: "fs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
 }
 
 fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {

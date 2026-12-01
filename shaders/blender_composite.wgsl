@@ -14,6 +14,7 @@ struct BlenderSceneUniforms {
     c2_dims: vec4<u32>,
     params: vec4<f32>,
     post_params: vec4<f32>,
+    prev_view_proj: mat4x4<f32>,
 };
 
 struct BlenderLight {
@@ -37,6 +38,11 @@ struct BlenderLight {
 @group(0) @binding(11) var env_sampler: sampler;
 @group(0) @binding(12) var prev_accum_tex: texture_2d<f32>;
 @group(0) @binding(13) var shadows_ao_half_tex: texture_2d<f32>;
+@group(0) @binding(14) var gb_local_mat: texture_2d<f32>;
+@group(0) @binding(15) var gb_uv_depth: texture_2d<f32>;
+@group(0) @binding(16) var color_tex_arr: texture_2d_array<f32>;
+@group(0) @binding(17) var data_tex_arr: texture_2d_array<f32>;
+@group(0) @binding(18) var mat_sampler: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -102,26 +108,42 @@ fn env_brdf_approx(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
     return f0 * ab.x + vec3<f32>(ab.y);
 }
 
+/// Authentic Troy Sobotka AgX sigmoid approximation (log2 inset -> 6th-order curve -> outset).
+/// Matches Blender 4/5 native AgX contrast and highlight rolloff in the 3D Viewport.
+fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2
+         - 40.14 * x4 * x
+         + 31.96 * x4
+         - 6.868 * x2 * x
+         + 0.4298 * x2
+         + 0.1191 * x
+         - 0.00232;
+}
+
 fn tonemap_agx(color_in: vec3<f32>) -> vec3<f32> {
-    let x = max(color_in, vec3<f32>(0.0));
-    let m1 = mat3x3<f32>(
-        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
-        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
-        vec3<f32>(0.07922375, 0.07916613, 0.87914297),
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
     );
-    let m2 = mat3x3<f32>(
-        vec3<f32>(1.19687900, -0.05289685, -0.05297163),
-        vec3<f32>(-0.09802088, 1.15190313, -0.09804345),
-        vec3<f32>(-0.09902975, -0.09896118, 1.15107367),
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
     );
-    let inset = m1 * x;
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    let curved = clamp((inset * (a * inset + b)) / (inset * (c * inset + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-    return clamp(m2 * curved, vec3<f32>(0.0), vec3<f32>(1.0));
+    let min_ev: f32 = -12.47393;
+    let max_ev: f32 = 4.026069;
+
+    var val = agx_mat * max(color_in, vec3<f32>(1e-6));
+    val = clamp(log2(max(val, vec3<f32>(1e-6))), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
+    val = agx_default_contrast_approx(val);
+    val = agx_mat_inv * val;
+    val = clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Return linear because the Rgba8UnormSrgb target applies hardware sRGB encoding
+    return pow(val, vec3<f32>(2.2));
 }
 
 fn inferno_ramp(t: f32) -> vec3<f32> {
@@ -142,7 +164,6 @@ fn inferno_ramp(t: f32) -> vec3<f32> {
 }
 
 /// 3x3 normal + position joint bilateral upsample of half-res Soft BVH Shadows (rgb) and GTAO (a).
-/// Produces denoised, edge-preserving soft shadows and contact AO even on frame 1 while orbiting!
 fn sample_bilateral_shadows_ao(full_coord: vec2<i32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let half_w = i32((scene.dims.x + 1u) / 2u);
     let half_h = i32((scene.dims.y + 1u) / 2u);
@@ -209,7 +230,6 @@ fn shade_surface_linear(
     let spec_env = mix(glossy_gi, diff_gi, rough_mix);
     let indirect = (kd_env * eff_albedo * diff_gi + env_spec_brdf * spec_env) * ssao;
 
-    // Dynamic Control Variate direct pass at FULL resolution using bilaterally upsampled soft BVH shadows
     let light_count = u32(scene.bounds_min_lights.w);
     var direct = vec3<f32>(0.0);
 
@@ -273,6 +293,145 @@ fn shade_surface_linear(
     return emission + indirect + direct;
 }
 
+/// Context passed into dynamically compiled Blender/Game-Engine WGSL material graphs.
+struct NarcShaderCtx {
+    world_pos: vec3<f32>,
+    local_pos: vec3<f32>,
+    world_normal: vec3<f32>,
+    geom_normal: vec3<f32>,
+    view_dir: vec3<f32>,
+    uv: vec2<f32>,
+    vcolor: vec4<f32>,
+    obj_color: vec4<f32>,
+    diff_gi: vec3<f32>,
+    glossy_gi: vec3<f32>,
+    shadows_ao: vec4<f32>,
+};
+
+/// Evaluates Diffuse BSDF lighting (Direct Lights + Soft BVH Shadows + 3D FP16 Radiance Cascades GI)
+/// for compiled Shader Nodes including Shader to RGB.
+fn narc_eval_diffuse_lit(ctx: NarcShaderCtx, color: vec3<f32>, roughness: f32, normal_in: vec3<f32>) -> vec3<f32> {
+    let n = normalize(select(ctx.world_normal, normal_in, length(normal_in) > 1e-4));
+    let light_count = u32(scene.bounds_min_lights.w);
+    var direct = vec3<f32>(0.0);
+
+    for (var li: u32 = 0u; li < light_count; li = li + 1u) {
+        let lt = lights[li];
+        let kind = u32(lt.pos_kind.w + 0.5);
+        var l_dir = vec3<f32>(0.0, 0.0, 1.0);
+        var atten = 1.0;
+        if (kind == 1u) {
+            l_dir = normalize(-lt.dir_radius.xyz);
+            atten = lt.color_power.w;
+        } else {
+            let to_l = lt.pos_kind.xyz - ctx.world_pos;
+            let d2 = max(dot(to_l, to_l), 0.04);
+            l_dir = to_l / sqrt(d2);
+            atten = lt.color_power.w / (4.0 * PI * d2);
+            if (kind == 3u) {
+                let cos_a = dot(-l_dir, normalize(lt.dir_radius.xyz));
+                atten = atten * smoothstep(lt.spot_params.x, lt.spot_params.y, cos_a);
+            }
+        }
+        let n_dot_l = max(dot(n, l_dir), 0.0);
+        if (n_dot_l > 0.001 && atten > 1e-4) {
+            var vis = 1.0;
+            if (li == 0u) {
+                vis = ctx.shadows_ao.x;
+            } else if (li == 1u) {
+                vis = ctx.shadows_ao.y;
+            } else if (li == 2u) {
+                vis = ctx.shadows_ao.z;
+            }
+            direct = direct + (color / PI) * lt.color_power.rgb * atten * n_dot_l * vis;
+        }
+    }
+    let indirect = color * ctx.diff_gi * ctx.shadows_ao.a * 0.12;
+    return direct + indirect;
+}
+
+/// Evaluates Glossy BSDF lighting (GGX Direct Specular + Radiance Cascades Glossy GI)
+/// for compiled Shader Nodes including Shader to RGB.
+fn narc_eval_glossy_lit(ctx: NarcShaderCtx, color: vec3<f32>, roughness_in: f32, normal_in: vec3<f32>) -> vec3<f32> {
+    let n = normalize(select(ctx.world_normal, normal_in, length(normal_in) > 1e-4));
+    let rough = clamp(roughness_in, 0.04, 0.99);
+    let n_dot_v = max(dot(n, ctx.view_dir), 1e-4);
+    let light_count = u32(scene.bounds_min_lights.w);
+    var direct = vec3<f32>(0.0);
+
+    for (var li: u32 = 0u; li < light_count; li = li + 1u) {
+        let lt = lights[li];
+        let kind = u32(lt.pos_kind.w + 0.5);
+        var l_dir = vec3<f32>(0.0, 0.0, 1.0);
+        var atten = 1.0;
+        if (kind == 1u) {
+            l_dir = normalize(-lt.dir_radius.xyz);
+            atten = lt.color_power.w;
+        } else {
+            let to_l = lt.pos_kind.xyz - ctx.world_pos;
+            let d2 = max(dot(to_l, to_l), 0.04);
+            l_dir = to_l / sqrt(d2);
+            atten = lt.color_power.w / (4.0 * PI * d2);
+            if (kind == 3u) {
+                let cos_a = dot(-l_dir, normalize(lt.dir_radius.xyz));
+                atten = atten * smoothstep(lt.spot_params.x, lt.spot_params.y, cos_a);
+            }
+        }
+        let n_dot_l = max(dot(n, l_dir), 0.0);
+        if (n_dot_l > 0.001 && atten > 1e-4) {
+            var vis = 1.0;
+            if (li == 0u) {
+                vis = ctx.shadows_ao.x;
+            } else if (li == 1u) {
+                vis = ctx.shadows_ao.y;
+            } else if (li == 2u) {
+                vis = ctx.shadows_ao.z;
+            }
+            let h = normalize(ctx.view_dir + l_dir);
+            let n_dot_h = max(dot(n, h), 0.0);
+            let h_dot_v = max(dot(h, ctx.view_dir), 0.0);
+            let ndf = distribution_ggx(n_dot_h, rough);
+            let geom = geometry_smith(n_dot_v, n_dot_l, rough);
+            let f = fresnel_schlick(h_dot_v, color);
+            let spec = (ndf * geom * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+            direct = direct + spec * n_dot_l * lt.color_power.rgb * atten * vis;
+        }
+    }
+    let env_spec = env_brdf_approx(color, rough, n_dot_v) * mix(ctx.glossy_gi, ctx.diff_gi, rough * rough) * ctx.shadows_ao.a * 0.45;
+    return direct + env_spec;
+}
+
+fn narc_eval_principled_lit(
+    ctx: NarcShaderCtx,
+    base_color: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    normal_in: vec3<f32>,
+    emission: vec3<f32>,
+    sss: f32,
+) -> vec3<f32> {
+    let n = normalize(select(ctx.world_normal, normal_in, length(normal_in) > 1e-4));
+    return shade_surface_linear(
+        ctx.world_pos,
+        n,
+        clamp(base_color, vec3<f32>(0.01), vec3<f32>(0.99)),
+        clamp(roughness, 0.04, 0.99),
+        clamp(metallic, 0.0, 1.0),
+        clamp(sss, 0.0, 1.0),
+        max(emission, vec3<f32>(0.0)),
+        ctx.diff_gi,
+        ctx.glossy_gi,
+        scene.flags.y != 0u,
+        ctx.shadows_ao,
+    );
+}
+
+// @NARC_CUSTOM_MATERIALS_BEGIN
+fn narc_eval_custom_material(mat_id: u32, ctx: NarcShaderCtx) -> vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+// @NARC_CUSTOM_MATERIALS_END
+
 struct CompositeOut {
     @location(0) color_srgb: vec4<f32>,
     @location(1) accum_linear: vec4<f32>,
@@ -289,6 +448,8 @@ fn fs_main(in: VsOut) -> CompositeOut {
 
     var linear_now = vec3<f32>(0.0);
     var is_heatmap = false;
+    var has_surface = false;
+    var surface_world_pos = vec3<f32>(0.0);
 
     if (emis_mask.w < 0.5) {
         if (render_mode == 3u && !split_enabled) {
@@ -301,16 +462,34 @@ fn fs_main(in: VsOut) -> CompositeOut {
             linear_now = eval_sky(rd);
         }
     } else {
+        has_surface = true;
         let pos_r = textureLoad(gb_pos_rough, coord, 0);
         let n_m = textureLoad(gb_normal_metal, coord, 0);
         let alb_sss = textureLoad(gb_albedo_sss, coord, 0);
+        let local_mat = textureLoad(gb_local_mat, coord, 0);
+        let uv_depth = textureLoad(gb_uv_depth, coord, 0);
         let diff_gi = textureLoad(active_diff_gi, coord, 0).rgb;
         let glossy_gi = textureLoad(active_glossy_gi, coord, 0).rgb;
         let demodulate = scene.flags.y != 0u;
 
         let world_pos = pos_r.xyz;
+        surface_world_pos = world_pos;
         let normal = normalize(n_m.xyz);
         let shadows_ao = sample_bilateral_shadows_ao(coord, world_pos, normal);
+        let mat_id = bitcast<u32>(local_mat.w);
+
+        var ctx: NarcShaderCtx;
+        ctx.world_pos = world_pos;
+        ctx.local_pos = local_mat.xyz;
+        ctx.world_normal = normal;
+        ctx.geom_normal = normal;
+        ctx.view_dir = normalize(scene.camera_pos_exposure.xyz - world_pos);
+        ctx.uv = uv_depth.xy;
+        ctx.vcolor = vec4<f32>(alb_sss.rgb, 1.0);
+        ctx.obj_color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        ctx.diff_gi = diff_gi;
+        ctx.glossy_gi = glossy_gi;
+        ctx.shadows_ao = shadows_ao;
 
         if (render_mode == 2u && !split_enabled) {
             linear_now = diff_gi * shadows_ao.a;
@@ -325,10 +504,17 @@ fn fs_main(in: VsOut) -> CompositeOut {
             let use_ref = in.clip_pos.x < split_px;
             let d_gi = select(diff_gi, textureLoad(ref_diff_gi, coord, 0).rgb, use_ref);
             let g_gi = select(glossy_gi, textureLoad(ref_glossy_gi, coord, 0).rgb, use_ref);
-            linear_now = shade_surface_linear(
-                world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
-                emis_mask.rgb, d_gi, g_gi, demodulate, shadows_ao
-            );
+            ctx.diff_gi = d_gi;
+            ctx.glossy_gi = g_gi;
+            let custom_res = narc_eval_custom_material(mat_id, ctx);
+            if (custom_res.w > 0.5) {
+                linear_now = custom_res.rgb;
+            } else {
+                linear_now = shade_surface_linear(
+                    world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
+                    emis_mask.rgb, d_gi, g_gi, demodulate, shadows_ao
+                );
+            }
         } else if (render_mode == 3u) {
             is_heatmap = true;
             let active_lin = shade_surface_linear(
@@ -345,18 +531,43 @@ fn fs_main(in: VsOut) -> CompositeOut {
             let err = length(tonemap_agx(ref_lin * exposure) - tonemap_agx(active_lin * exposure)) * scene.params.x;
             linear_now = inferno_ramp(err);
         } else {
-            linear_now = shade_surface_linear(
-                world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
-                emis_mask.rgb, diff_gi, glossy_gi, demodulate, shadows_ao
-            );
+            let custom_res = narc_eval_custom_material(mat_id, ctx);
+            if (custom_res.w > 0.5) {
+                linear_now = custom_res.rgb;
+            } else {
+                linear_now = shade_surface_linear(
+                    world_pos, normal, alb_sss.rgb, pos_r.w, n_m.w, alb_sss.a,
+                    emis_mask.rgb, diff_gi, glossy_gi, demodulate, shadows_ao
+                );
+            }
         }
     }
 
+    // Temporal accumulation: progressive TAA when still, motion-vector reprojection when moving
     var accum = linear_now;
-    if (accum_count > 1u && !is_heatmap) {
+    if (!is_heatmap && accum_count > 1u) {
         let prev = textureLoad(prev_accum_tex, coord, 0).rgb;
         let alpha = 1.0 / f32(accum_count);
         accum = mix(prev, linear_now, alpha);
+    } else if (!is_heatmap && accum_count == 0u && has_surface) {
+        // Motion-vector reprojection mode (accum_count == 0 signals active camera orbit with valid prev_view_proj)
+        let prev_clip = scene.prev_view_proj * vec4<f32>(surface_world_pos, 1.0);
+        if (prev_clip.w > 1e-4) {
+            let prev_ndc = prev_clip.xy / prev_clip.w;
+            let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+            if (prev_uv.x > 0.002 && prev_uv.x < 0.998 && prev_uv.y > 0.002 && prev_uv.y < 0.998) {
+                let pc = vec2<i32>(
+                    clamp(i32(prev_uv.x * f32(scene.dims.x)), 0, i32(scene.dims.x) - 1),
+                    clamp(i32(prev_uv.y * f32(scene.dims.y)), 0, i32(scene.dims.y) - 1),
+                );
+                let prev_col = textureLoad(prev_accum_tex, pc, 0).rgb;
+                // Soft luma-gated clamping to suppress ghosting while smoothing shadows/AO during orbit
+                let diff_l = length(prev_col - linear_now);
+                let max_d = max(length(linear_now) * 0.35, 0.08);
+                let w_reproj = clamp(1.0 - diff_l / max(max_d, 1e-4), 0.0, 0.72);
+                accum = mix(linear_now, prev_col, w_reproj);
+            }
+        }
     }
 
     var out: CompositeOut;

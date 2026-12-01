@@ -296,3 +296,86 @@ pub unsafe extern "C" fn narc_blender_get_stats(
         *out = eng.stats();
     });
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_set_material_graphs(
+    ptr: *mut LockedBlenderEngine,
+    json_ptr: *const u8,
+    json_len: u32,
+) {
+    if json_ptr.is_null() || json_len == 0 {
+        with_engine(ptr, (), |eng| eng.set_material_graphs_json(""));
+        return;
+    }
+    let bytes = slice::from_raw_parts(json_ptr, json_len as usize);
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        with_engine(ptr, (), |eng| eng.set_material_graphs_json(s));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_set_world_graph(
+    ptr: *mut LockedBlenderEngine,
+    json_ptr: *const u8,
+    json_len: u32,
+) {
+    if json_ptr.is_null() || json_len == 0 {
+        with_engine(ptr, (), |eng| eng.set_world_graph_json(""));
+        return;
+    }
+    let bytes = slice::from_raw_parts(json_ptr, json_len as usize);
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        with_engine(ptr, (), |eng| eng.set_world_graph_json(s));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_readback_hdr_passes(
+    ptr: *mut LockedBlenderEngine,
+    hdr_ptr: *mut f32,
+    hdr_len: u32,
+    depth_ptr: *mut f32,
+    depth_len: u32,
+    normal_ptr: *mut f32,
+    normal_len: u32,
+) {
+    if hdr_ptr.is_null() || hdr_len == 0 {
+        return;
+    }
+    let hdr = slice::from_raw_parts_mut(hdr_ptr, hdr_len as usize);
+    let mut depth_opt = if !depth_ptr.is_null() && depth_len > 0 {
+        Some(slice::from_raw_parts_mut(depth_ptr, depth_len as usize))
+    } else {
+        None
+    };
+    let mut normal_opt = if !normal_ptr.is_null() && normal_len > 0 {
+        Some(slice::from_raw_parts_mut(normal_ptr, normal_len as usize))
+    } else {
+        None
+    };
+    with_engine(ptr, (), |eng| {
+        eng.readback_hdr_and_aov_passes(hdr, depth_opt.as_deref_mut(), normal_opt.as_deref_mut());
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn narc_blender_export_bundle(
+    ptr: *mut LockedBlenderEngine,
+    dir_ptr: *const u8,
+    dir_len: u32,
+) -> i32 {
+    if dir_ptr.is_null() || dir_len == 0 {
+        return -1;
+    }
+    let bytes = slice::from_raw_parts(dir_ptr, dir_len as usize);
+    let Ok(dir_str) = std::str::from_utf8(bytes) else {
+        return -1;
+    };
+    with_engine(ptr, -1, |eng| match eng.export_portable_bundle(dir_str) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("[narc-blender] export bundle failed: {}", err);
+            -1
+        }
+    })
+}
