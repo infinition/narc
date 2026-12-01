@@ -657,6 +657,11 @@ class _MaterialRegistry:
                         desc.roughness_tex = self._upload_data_tex(img)
 
                 mt_in = shader.inputs.get("Metallic")
+                if mt_in is None and shader.type == "GROUP":
+                    for sib in mat.node_tree.nodes:
+                        if sib.type == "BSDF_PRINCIPLED":
+                            mt_in = sib.inputs.get("Metallic")
+                            break
                 if mt_in is not None:
                     desc.metallic = float(mt_in.default_value)
                     img = _find_upstream_image(mt_in, group_stack=gstack)
@@ -800,8 +805,34 @@ def extract_world_sky(scene):
                 env_img = node.image
         for node in world.node_tree.nodes:
             if node.type == "BACKGROUND":
-                col = node.inputs["Color"].default_value
+                col_in = node.inputs["Color"]
                 st = float(node.inputs["Strength"].default_value)
+                # If Background.Color is driven by a procedural Sky Group (e.g. CYM_Sky_Group),
+                # extract its Horizon / Zenith RGB nodes and Strength value instead of flat gray default.
+                if col_in.is_linked:
+                    src_node = col_in.links[0].from_node
+                    if src_node is not None and src_node.type == "GROUP" and src_node.node_tree is not None:
+                        g_hor = None
+                        g_zen = None
+                        g_str = None
+                        for gn in src_node.node_tree.nodes:
+                            lname = (gn.name + " " + (gn.label or "")).lower()
+                            if gn.type == "RGB" and len(gn.outputs) > 0:
+                                c = gn.outputs[0].default_value
+                                rgb = (float(c[0]), float(c[1]), float(c[2]))
+                                if "horizon" in lname:
+                                    g_hor = rgb
+                                elif "zenith" in lname:
+                                    g_zen = rgb
+                            elif gn.type == "VALUE" and "strength" in lname and len(gn.outputs) > 0:
+                                g_str = float(gn.outputs[0].default_value)
+                        if g_hor is not None or g_zen is not None:
+                            hor = g_hor or g_zen
+                            zen = g_zen or g_hor
+                            eff_st = max(st * (g_str if g_str is not None else 1.0), 0.0)
+                            return hor, zen, eff_st, env_img
+
+                col = col_in.default_value
                 r, g, b = float(col[0]), float(col[1]), float(col[2])
                 horizon = (r * 0.85, g * 0.88, b * 0.92)
                 zenith = (min(r * 1.15 + 0.03, 1.5), min(g * 1.18 + 0.04, 1.5), min(b * 1.25 + 0.06, 1.5))
