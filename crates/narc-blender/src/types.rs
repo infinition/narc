@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 
 pub const MAX_LIGHTS: usize = 32;
-pub const TEX_ARRAY_SIZE: u32 = 512;
+pub const TEX_ARRAY_SIZE: u32 = 1024;
 pub const MAX_TEX_LAYERS: usize = 256;
 
 /// Cascade 0: 28x20x28 spatial x 4x4 angular = 250,880 texels (1.91 MiB FP16)

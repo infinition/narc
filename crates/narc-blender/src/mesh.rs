@@ -119,7 +119,11 @@ pub fn build_indexed_vertices_with_tangents(
 /// Also flips V vertically from Blender's bottom-up image storage to standard top-down UV lookup.
 pub fn resample_rgba8_to_layer(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
     let dst_size = TEX_ARRAY_SIZE as usize;
-    let mut dst = vec![255u8; dst_size * dst_size * 4];
+    let byte_len = dst_size * dst_size * 4;
+    if src_w == TEX_ARRAY_SIZE && src_h == TEX_ARRAY_SIZE && src.len() >= byte_len {
+        return src[..byte_len].to_vec();
+    }
+    let mut dst = vec![255u8; byte_len];
     if src_w == 0 || src_h == 0 || src.len() < (src_w as usize * src_h as usize * 4) {
         return dst;
     }

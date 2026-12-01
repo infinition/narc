@@ -44,10 +44,14 @@ _BSDF_TYPES = {
 }
 
 
-def _trace_uv_attr_name(vec_socket, visited=None, max_depth=8, group_stack=()):
-    """Traces a TEX_IMAGE Vector socket upstream to find a named UVMap or Geometry Nodes Attribute."""
+def _trace_uv_info(vec_socket, visited=None, max_depth=8, group_stack=()):
+    """Traces a TEX_IMAGE Vector socket upstream to find (uv_attr_name, uv_mapping).
+    uv_mapping is (loc_x, loc_y, rot_z, scale_x, scale_y, vector_type) when a Mapping node is present.
+    """
+    uv_name = None
+    uv_mapping = None
     if vec_socket is None or not vec_socket.is_linked or max_depth <= 0:
-        return None
+        return None, None
     if visited is None:
         visited = set()
 
@@ -60,16 +64,36 @@ def _trace_uv_attr_name(vec_socket, visited=None, max_depth=8, group_stack=()):
             continue
         visited.add(key)
 
+        if node.type == "MAPPING":
+            loc = node.inputs["Location"].default_value if "Location" in node.inputs else (0.0, 0.0, 0.0)
+            rot = node.inputs["Rotation"].default_value if "Rotation" in node.inputs else (0.0, 0.0, 0.0)
+            scl = node.inputs["Scale"].default_value if "Scale" in node.inputs else (1.0, 1.0, 1.0)
+            vtype = getattr(node, "vector_type", "POINT")
+            uv_mapping = (
+                float(loc[0]),
+                float(loc[1]),
+                float(rot[2]),
+                float(scl[0]),
+                float(scl[1]),
+                str(vtype),
+            )
+            vec_in = node.inputs.get("Vector")
+            if vec_in is not None and vec_in.is_linked:
+                sub_name, _ = _trace_uv_info(vec_in, visited, max_depth - 1, group_stack)
+                if sub_name:
+                    uv_name = sub_name
+            return uv_name, uv_mapping
+
         if node.type == "UVMAP":
             name = getattr(node, "uv_map", "")
             if name:
-                return name
+                return name, None
             continue
 
         if node.type == "ATTRIBUTE":
             name = getattr(node, "attribute_name", "")
             if name:
-                return name
+                return name, None
             continue
 
         if node.type == "GROUP_INPUT" and len(group_stack) > 0:
@@ -78,9 +102,9 @@ def _trace_uv_attr_name(vec_socket, visited=None, max_depth=8, group_stack=()):
             in_name = getattr(link.from_socket, "name", "")
             outer_sock = outer_group.inputs.get(in_name)
             if outer_sock is not None and outer_sock.is_linked:
-                res = _trace_uv_attr_name(outer_sock, visited, max_depth - 1, parent_stack)
-                if res:
-                    return res
+                sub_name, sub_map = _trace_uv_info(outer_sock, visited, max_depth - 1, parent_stack)
+                if sub_name is not None or sub_map is not None:
+                    return sub_name, sub_map
             continue
 
         if node.type == "GROUP" and node.node_tree is not None:
@@ -90,17 +114,25 @@ def _trace_uv_attr_name(vec_socket, visited=None, max_depth=8, group_stack=()):
                 if gn.type == "GROUP_OUTPUT":
                     gsock = gn.inputs.get(out_name)
                     if gsock is not None and gsock.is_linked:
-                        res = _trace_uv_attr_name(gsock, visited, max_depth - 1, child_stack)
-                        if res:
-                            return res
+                        sub_name, sub_map = _trace_uv_info(gsock, visited, max_depth - 1, child_stack)
+                        if sub_name is not None or sub_map is not None:
+                            return sub_name, sub_map
             continue
 
         for inp in node.inputs:
             if inp.is_linked and inp.type in {"VECTOR", "RGBA"}:
-                res = _trace_uv_attr_name(inp, visited, max_depth - 1, group_stack)
-                if res:
-                    return res
-    return None
+                sub_name, sub_map = _trace_uv_info(inp, visited, max_depth - 1, group_stack)
+                if sub_name is not None or sub_map is not None:
+                    return sub_name, sub_map
+    return uv_name, uv_mapping
+
+
+def _trace_uv_attr_name(vec_socket, visited=None, max_depth=8, group_stack=()):
+    """Returns a hashable (uv_name, uv_mapping) spec tuple or None."""
+    uv_name, uv_mapping = _trace_uv_info(vec_socket, visited, max_depth, group_stack)
+    if uv_name is None and uv_mapping is None:
+        return None
+    return (uv_name, uv_mapping)
 
 
 def _select_color_inputs(node):
@@ -142,7 +174,7 @@ def _merge_source_info(dst, sub):
         dst["fallback_rgb"] = sub["fallback_rgb"]
 
 
-def _trace_socket_sources(socket, visited=None, max_depth=14, group_stack=None):
+def _trace_socket_sources(socket, visited=None, max_depth=32, group_stack=None):
     """Recursively traces a shader socket upstream (including entering and exiting ShaderNodeGroups).
     Returns dict with keys: image, uv_attr, vcolor_attr, use_obj_color, fallback_rgb.
     """
@@ -312,7 +344,22 @@ def _scan_node_tree_fallback_image(node_tree, visited=None, depth=0):
     return None, None
 
 
-def _find_primary_shader_node(node_tree, visited=None, max_depth=12, group_stack=()):
+def _is_pbr_surface_group(node) -> bool:
+    """Returns True if a ShaderNodeGroup exposes PBR surface inputs (e.g. Base Color / Albedo)
+    or implements an EEVEE NPR ShaderToRGB->Emission pipeline internally."""
+    if node.type != "GROUP" or node.node_tree is None:
+        return False
+    pbr_color_names = {"base color", "albedo", "diffuse color", "basecolor"}
+    has_pbr_color = any(inp.name.lower() in pbr_color_names for inp in node.inputs)
+    if has_pbr_color:
+        return True
+    has_shader_to_rgb = any(n.type == "SHADERTORGB" for n in node.node_tree.nodes)
+    if has_shader_to_rgb and any(inp.type == "RGBA" for inp in node.inputs):
+        return True
+    return False
+
+
+def _find_primary_shader_node(node_tree, visited=None, max_depth=16, group_stack=()):
     """Walks backward from Material Output -> Surface through Mix/Add/Group/ShaderToRGB nodes.
     Returns (shader_node, group_stack, alpha_mask_image).
     """
@@ -332,6 +379,8 @@ def _find_primary_shader_node(node_tree, visited=None, max_depth=12, group_stack
             if node.type in _BSDF_TYPES:
                 return node, gstack, None
             if node.type == "GROUP" and node.node_tree is not None:
+                if _is_pbr_surface_group(node):
+                    return node, gstack, None
                 res, rgstack, ralpha = _find_primary_shader_node(
                     node.node_tree, visited, depth - 1, gstack + (node,)
                 )
@@ -441,8 +490,8 @@ def _extract_image_rgba8(img, is_color: bool = True):
         img.pixels.foreach_get(buf)
         arr = buf.reshape((h, w, 4))
         if w > 1024 or h > 1024:
-            sx = max(1, w // 512)
-            sy = max(1, h // 512)
+            sx = max(1, w // 1024)
+            sy = max(1, h // 1024)
             arr = arr[::sy, ::sx, :]
             h, w = arr.shape[0], arr.shape[1]
         # Float/EXR color textures in linear colorspace need linear->sRGB before Rgba8UnormSrgb upload
@@ -587,12 +636,17 @@ class _MaterialRegistry:
                 if desc.alpha_tex >= 0:
                     desc.alpha_cutoff = 0.35
 
-            if shader is not None and shader.type == "BSDF_PRINCIPLED":
-                bc_in = shader.inputs.get("Base Color")
+            if shader is not None and shader.type in {"BSDF_PRINCIPLED", "GROUP"}:
+                bc_in = (
+                    shader.inputs.get("Base Color")
+                    or shader.inputs.get("Albedo")
+                    or shader.inputs.get("Diffuse Color")
+                    or shader.inputs.get("Color")
+                )
                 if bc_in is not None:
                     src = _trace_socket_sources(bc_in, group_stack=gstack)
                     vcolor_attr_name, uv_attr_name = self._apply_albedo_source(
-                        desc, src, bc_in.default_value
+                        desc, src, bc_in.default_value if bc_in.type == "RGBA" else None
                     )
 
                 rg_in = shader.inputs.get("Roughness")
@@ -709,6 +763,7 @@ class _MaterialRegistry:
                     if tex_idx >= 0:
                         desc.albedo_tex = tex_idx
                         desc.base_color = (ctypes.c_float * 3)(1.0, 1.0, 1.0)
+                        desc.emission = (ctypes.c_float * 3)(0.0, 0.0, 0.0)
                         uv_attr_name = fb_uv
         elif mat is not None:
             dc = getattr(mat, "diffuse_color", (0.72, 0.72, 0.72, 1.0))
@@ -812,8 +867,56 @@ def sync_lights(engine_handle, depsgraph):
     engine_handle.upload_lights()
 
 
-def _extract_uv_attribute(mesh, num_verts: int, num_loops: int, preferred_name=None):
-    """Returns (domain_str, uv_float32_array) from mesh.uv_layers or Geometry Nodes mesh.attributes."""
+def _apply_uv_mapping(uv_arr: np.ndarray, uv_mapping):
+    """Applies a Blender ShaderNodeMapping 2D UV transform (loc, rot_z, scale, vector_type)."""
+    if uv_arr is None or uv_mapping is None:
+        return uv_arr
+    lx, ly, rz, sx, sy, vtype = uv_mapping
+    is_identity = (
+        abs(lx) < 1e-6
+        and abs(ly) < 1e-6
+        and abs(rz) < 1e-6
+        and abs(sx - 1.0) < 1e-6
+        and abs(sy - 1.0) < 1e-6
+    )
+    if is_identity:
+        return uv_arr
+    u = uv_arr[:, 0]
+    v = uv_arr[:, 1]
+    if vtype == "TEXTURE":
+        u = u - lx
+        v = v - ly
+        if abs(rz) > 1e-6:
+            c, s = math.cos(-rz), math.sin(-rz)
+            u, v = u * c - v * s, u * s + v * c
+        u = u / (sx if abs(sx) > 1e-6 else 1.0)
+        v = v / (sy if abs(sy) > 1e-6 else 1.0)
+    else:
+        u = u * sx
+        v = v * sy
+        if abs(rz) > 1e-6:
+            c, s = math.cos(rz), math.sin(rz)
+            u, v = u * c - v * s, u * s + v * c
+        if vtype == "POINT":
+            u = u + lx
+            v = v + ly
+    out = np.empty_like(uv_arr)
+    out[:, 0] = u
+    out[:, 1] = v
+    return out
+
+
+def _extract_uv_attribute(mesh, num_verts: int, num_loops: int, preferred_spec=None):
+    """Returns (domain_str, uv_float32_array) from mesh.uv_layers or Geometry Nodes mesh.attributes,
+    applying any ShaderNodeMapping transform encoded in preferred_spec.
+    """
+    preferred_name = None
+    uv_mapping = None
+    if isinstance(preferred_spec, tuple):
+        preferred_name, uv_mapping = preferred_spec
+    elif isinstance(preferred_spec, str):
+        preferred_name = preferred_spec
+
     def _read_uv_layer(layer):
         if layer is None or num_loops <= 0:
             return None, None
@@ -851,16 +954,21 @@ def _extract_uv_attribute(mesh, num_verts: int, num_loops: int, preferred_name=N
     uv_layers = getattr(mesh, "uv_layers", None)
     all_attrs = getattr(mesh, "attributes", None)
 
+    def _finish(dom, arr):
+        if dom is not None and arr is not None and uv_mapping is not None:
+            arr = _apply_uv_mapping(arr, uv_mapping)
+        return dom, arr
+
     # 1. Explicit UVMap / Attribute name referenced by the shader
     if preferred_name:
         if uv_layers is not None:
             dom, arr = _read_uv_layer(uv_layers.get(preferred_name))
             if dom is not None:
-                return dom, arr
+                return _finish(dom, arr)
         if all_attrs is not None:
             dom, arr = _read_generic_attr(all_attrs.get(preferred_name))
             if dom is not None:
-                return dom, arr
+                return _finish(dom, arr)
 
     # 2. Active UV layer (or any non-zero UV layer)
     fallback_dom, fallback_arr = None, None
@@ -869,14 +977,14 @@ def _extract_uv_attribute(mesh, num_verts: int, num_loops: int, preferred_name=N
         dom, arr = _read_uv_layer(active)
         if dom is not None:
             if np.any(arr):
-                return dom, arr
+                return _finish(dom, arr)
             fallback_dom, fallback_arr = dom, arr
         for layer in uv_layers:
             if layer == active:
                 continue
             dom, arr = _read_uv_layer(layer)
             if dom is not None and np.any(arr):
-                return dom, arr
+                return _finish(dom, arr)
 
     # 3. Geometry Nodes FLOAT2 attributes (e.g. UVMap, uv_map, SurfaceUV stored via Store Named Attribute)
     if all_attrs is not None and len(all_attrs) > 0:
@@ -889,9 +997,9 @@ def _extract_uv_attribute(mesh, num_verts: int, num_loops: int, preferred_name=N
         for _, attr in candidates:
             dom, arr = _read_generic_attr(attr)
             if dom is not None and np.any(arr):
-                return dom, arr
+                return _finish(dom, arr)
 
-    return fallback_dom, fallback_arr
+    return _finish(fallback_dom, fallback_arr)
 
 
 def _extract_color_attribute(mesh, num_verts: int, num_loops: int, preferred_name=None):
