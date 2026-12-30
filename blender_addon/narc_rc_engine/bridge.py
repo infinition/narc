@@ -72,7 +72,6 @@ def _find_dylib() -> Path:
     candidates = [
         here / "libnarc_blender.dylib",
         here.parent.parent / "target" / "release" / "libnarc_blender.dylib",
-        Path("/Users/infinition/Coding/NARC/target/release/libnarc_blender.dylib"),
     ]
     for p in candidates:
         if p.exists():

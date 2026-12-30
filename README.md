@@ -2,13 +2,12 @@
 
 Moteur de rendu temps réel modulaire en Rust / `wgpu` / WGSL conçu pour Apple Silicon (Metal) et portable vers d'autres moteurs de jeu et le web (WebGPU). Il inclut un moteur de rendu externe complet pour Blender 5.2 LTS (`NARC-RC (Metal Radiance Cascades)`) et un compilateur de graphes de Shader Nodes vers WGSL.
 
-Emplacement local : `/Users/infinition/Coding/NARC`
-Lien add-on Blender 5.2 : `/Users/infinition/Library/Application Support/Blender/5.2/scripts/addons/narc_rc_engine` -> `/Users/infinition/Coding/NARC/blender_addon/narc_rc_engine`
+> Note : l'ancien prototype de recherche (`poc-synthetic-v1`) est archivé dans la branche `archive/poc-synthetic-v1`.
 
 ## Architecture du projet
 
 ```text
-/Users/infinition/Coding/NARC/
+narc/
 ├── Cargo.toml
 ├── crates/
 │   ├── narc-core/       # Mathématiques pures, FP16, encodage octaédrique, layout cache 5D, métriques PSNR
@@ -58,7 +57,6 @@ Lien add-on Blender 5.2 : `/Users/infinition/Library/Application Support/Blender
 ### Compiler et lancer les tests unitaires
 
 ```bash
-cd /Users/infinition/Coding/NARC
 cargo build --release --workspace
 cargo test --release --workspace
 ```
@@ -68,7 +66,6 @@ cargo test --release --workspace
 Important sur macOS (Apple Silicon / AMFI) : fermer Blender avant de remplacer la `.dylib` et toujours supprimer l'ancien fichier avant copie pour créer un nouvel inode signé proprement.
 
 ```bash
-cd /Users/infinition/Coding/NARC
 cargo build --release -p narc-blender
 rm -f blender_addon/narc_rc_engine/libnarc_blender.dylib
 cp target/release/libnarc_blender.dylib blender_addon/narc_rc_engine/libnarc_blender.dylib
@@ -90,10 +87,10 @@ cargo run --release -p narc-app
 cargo run --release -p narc-app -- --bench
 
 # Vérification automatisée dans Blender 5.2 LTS
-/Applications/Blender.app/Contents/MacOS/Blender --background --factory-startup --python /Users/infinition/Coding/NARC/scripts/verify_blender_addon.py
+/Applications/Blender.app/Contents/MacOS/Blender --background --factory-startup --python scripts/verify_blender_addon.py
 
 # Lancer Blender 5.2 sur la scène de test GI NARC-RC
-/Applications/Blender.app/Contents/MacOS/Blender --python /Users/infinition/Coding/NARC/scripts/launch_blender_demo.py
+/Applications/Blender.app/Contents/MacOS/Blender --python scripts/launch_blender_demo.py
 ```
 
 ## Prochaines étapes (Roadmap)

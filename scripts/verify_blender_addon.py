@@ -1,8 +1,11 @@
 import os
 import sys
+from pathlib import Path
 import bpy
 
-addon_parent = "/Users/infinition/Coding/NARC/blender_addon"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RESULTS_DIR = REPO_ROOT / "results"
+addon_parent = str(REPO_ROOT / "blender_addon")
 if addon_parent not in sys.path:
     sys.path.insert(0, addon_parent)
 
@@ -16,13 +19,13 @@ scene.render.resolution_y = 720
 scene.render.resolution_percentage = 100
 scene.render.image_settings.file_format = "PNG"
 
-os.makedirs("/Users/infinition/Coding/NARC/results", exist_ok=True)
+os.makedirs(RESULTS_DIR, exist_ok=True)
 
 # 1. Render NARC-RC (3D FP16 Cascades + 16-sample TAA + Soft Shadows + GTAO)
 scene.narc_rc.render_mode = "NARC_RC"
 scene.narc_rc.split_screen = False
 scene.narc_rc.f12_samples = 16
-scene.render.filepath = "/Users/infinition/Coding/NARC/results/blender_narc_rc.png"
+scene.render.filepath = str(RESULTS_DIR / "blender_narc_rc.png")
 bpy.ops.render.render(write_still=True)
 
 eng = narc_rc_engine.bridge.NarcEngineHandle.get()
@@ -37,7 +40,7 @@ print(
 scene.narc_rc.render_mode = "REFERENCE"
 scene.narc_rc.ref_spp = 12
 scene.narc_rc.f12_samples = 1
-scene.render.filepath = "/Users/infinition/Coding/NARC/results/blender_reference.png"
+scene.render.filepath = str(RESULTS_DIR / "blender_reference.png")
 bpy.ops.render.render(write_still=True)
 st_ref = eng.get_stats()
 print(f"[REFERENCE] frame={st_ref.last_frame_ms:.3f} ms (speedup={st_ref.last_frame_ms / max(st_narc.last_frame_ms, 0.001):.2f}x)")
@@ -47,7 +50,7 @@ scene.narc_rc.render_mode = "NARC_RC"
 scene.narc_rc.split_screen = True
 scene.narc_rc.split_x = 0.5
 scene.narc_rc.f12_samples = 2
-scene.render.filepath = "/Users/infinition/Coding/NARC/results/blender_split.png"
+scene.render.filepath = str(RESULTS_DIR / "blender_split.png")
 bpy.ops.render.render(write_still=True)
 
 narc_rc_engine.unregister()
